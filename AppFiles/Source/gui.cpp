@@ -21,10 +21,12 @@
 
 using std::wstring;
 namespace {
-const COLORREF bg=RGB(20,25,35), panel=RGB(32,40,54), ink=RGB(239,243,250),
-    muted=RGB(166,181,201), mint=RGB(112,232,198);
 constexpr UINT progressMsg=WM_APP+1, doneMsg=WM_APP+2;
-enum { addId=101,pauseId,resumeId,removeId,browseId,folderId,openId,detailsId,cancelId };
+enum { addId=101,pauseId,resumeId,removeId,folderId,openId,detailsId,cancelId,themeId,resetDeleteId,redownloadId,
+       pauseAllId,resumeAllId,clearDoneId,priorityId,findId,shortcutsId,newestId,
+       tasksMenu=160,fileMenu,downloadsMenu,viewMenu,helpMenu,
+       allTab=180,activeTab,queuedTab,pausedTab,completeTab,failedTab };
+enum class Removal { ask, entry, file };
 enum { priorityLowId=2100,priorityNormalId,priorityHighId };
 const wchar_t* const priorities[]={L"Low",L"Normal",L"High"};
 enum class State { queued, downloading, pausing, paused, complete, failed };
@@ -45,6 +47,7 @@ struct PreparedVideo {
     }
 };
 struct Job {
+    int viewIndex=-1; // UI thread only. A hidden transfer has no ListView row.
     std::atomic<bool> stop{false};
     int priority=1;
     DWORD lastData=0;
@@ -81,6 +84,7 @@ struct Job {
     size_t attemptBase=0;
     HWND progressWindow=nullptr;
     bool cancelling=false,legacyMedia=false;
+    Removal pendingRemoval=Removal::ask;
     bool estimated=false,finishing=false;
     wstring url,path,error,description;
     State state=State::queued;
@@ -154,8 +158,8 @@ bool pauseAll(){
     for(auto& job:jobs)if(job->running()){job->requestPause();pending=true;}
     return pending;
 }
-HWND window,list,urlBox,pathBox,add,pauseButton,resumeButton,removeButton,folderButton,browse,detail,emptyList,summary,title,urlLabel,pathLabel;
-HFONT font,hero;
+HWND window,list,searchBox,detail,emptyList,summary,themeButton,totalSpeed;
+HFONT font,uiText,uiStrong,uiIcon;
 HBRUSH background,field;
 bool closing=false;
 constexpr UINT trayMsg=WM_APP+4,showManagerMsg=WM_APP+5;
@@ -303,17 +307,73 @@ void load() {
     }
     fclose(f);
 }
-int selected(){return ListView_GetNextItem(list,-1,LVNI_SELECTED);}
+// Keep the history and queue in their original order while filtering the view.
+int indexOf(Job*);
+std::vector<Job*> visibleJobs;
+int currentTab=allTab;
+wstring query;
+bool rebuilding=false,newestFirst=false;
+int selected(){
+    int item=ListView_GetNextItem(list,-1,LVNI_SELECTED);
+    return item>=0 && size_t(item)<visibleJobs.size()?indexOf(visibleJobs[item]):-1;
+}
+int tabFor(State state){
+    switch(state){
+    case State::queued:return queuedTab;
+    case State::paused:return pausedTab;
+    case State::complete:return completeTab;
+    case State::failed:return failedTab;
+    default:return activeTab;
+    }
+}
+wstring lowerCase(wstring s){
+    if(!s.empty())CharLowerBuffW(&s[0],s.size());
+    return s;
+}
+bool matches(const Job& j){
+    return (currentTab==allTab || currentTab==tabFor(j.state)) &&
+        (query.empty() || lowerCase(nameOf(j.path)+L"\n"+j.description).find(query)!=wstring::npos);
+}
+void detachRow(Job& j){
+    int pos=j.viewIndex;
+    if(pos<0)return;
+    j.viewIndex=-1;
+    visibleJobs.erase(visibleJobs.begin()+pos);
+    for(size_t n=pos;n<visibleJobs.size();++n)visibleJobs[n]->viewIndex=n;
+    ListView_DeleteItem(list,pos);
+}
 void actions() {
-    if(emptyList) ShowWindow(emptyList,jobs.empty()?SW_SHOW:SW_HIDE);
-    int i=selected(); Job* j=i>=0 && size_t(i)<jobs.size()?jobs[i].get():nullptr;
-    EnableWindow(pauseButton,j&&(j->state==State::downloading || j->state==State::queued));
-    EnableWindow(resumeButton,j&&(j->state==State::paused || j->state==State::failed));
-    EnableWindow(folderButton,j!=nullptr);
-    EnableWindow(removeButton,j && !j->running());
+    if(rebuilding)return;
+    if(visibleJobs.empty()){
+        SetWindowTextW(emptyList,jobs.empty()?L"Use Add URL or press Ctrl+N to start a download.":L"No downloads match these filters.");
+        ShowWindow(emptyList,SW_SHOW);
+    }else ShowWindow(emptyList,SW_HIDE);
+    int i=selected();
+    Job* j=i>=0?jobs[i].get():nullptr;
+    auto enable=[](int id,bool enabled){EnableWindow(GetDlgItem(window,id),enabled);};
+    enable(pauseId,j && (j->state==State::downloading || j->state==State::queued));
+    enable(resumeId,j && (j->state==State::paused || j->state==State::failed));
+    enable(folderId,j!=nullptr);enable(detailsId,j!=nullptr);
+    enable(removeId,j && !j->cancelling);
+    enable(redownloadId,j && !j->cancelling && !j->url.empty());
+    enable(priorityId,j && !j->cancelling && j->state!=State::complete);
     SetWindowTextW(detail,j?(j->error.empty()?j->path:j->error).c_str():L"");
-    int waiting=0; for(auto& item:jobs) if(item->state==State::queued)++waiting;
-    std::wostringstream line; line<<jobs.size()<<L" files    /    "<<runningCount()<<L" active    /    "<<waiting<<L" queued";
+    int counts[failedTab-allTab+1]={};
+    counts[0]=jobs.size();
+    bool canPause=false;
+    for(auto& item:jobs){
+        ++counts[tabFor(item->state)-allTab];
+        if(item->state==State::downloading || item->state==State::queued)canPause=true;
+    }
+    enable(pauseAllId,canPause);enable(resumeAllId,counts[pausedTab-allTab]>0);
+    enable(clearDoneId,counts[completeTab-allTab]>0);
+    const wchar_t* names[]={L"All",L"Active",L"Queued",L"Paused",L"Complete",L"Failed"};
+    for(int k=0;k<=failedTab-allTab;++k){
+        std::wostringstream caption;caption<<names[k]<<L"  "<<counts[k];
+        HWND tab=GetDlgItem(window,allTab+k);
+        if(value(tab)!=caption.str())SetWindowTextW(tab,caption.str().c_str());
+    }
+    std::wostringstream line;line<<visibleJobs.size()<<L" of "<<jobs.size()<<L" shown   \u00b7   "<<runningCount()<<L" active";
     SetWindowTextW(summary,line.str().c_str());
 }
 int percentOf(const Job& j){
@@ -325,20 +385,67 @@ wstring totalText(const Job& j){
     if(j.total<=0)return L"\u2014";
     return (j.estimated?L"\u2248 ":L"")+units(j.total);
 }
-void row(int i) {
-    Job& j=*jobs[i];
+wstring timeLeft(const Job& j){
+    if(j.state!=State::downloading || j.finishing || j.speed<1 || j.total<=j.received)return L"\u2014";
+    auto t=(long long)std::ceil((j.total-j.received)/j.speed);
+    std::wostringstream out;
+    if(j.estimated)out<<L"\u2248 ";
+    if(t>=3600)out<<t/3600<<L"h "<<t/60%60<<L"m";
+    else if(t>=60)out<<t/60<<L"m "<<t%60<<L"s";
+    else out<<t<<L"s";
+    return out.str();
+}
+void row(int index) {
+    Job& j=*jobs[index];
+    if(!matches(j)){detachRow(j);return;}
+    int i=j.viewIndex;
     std::wostringstream percent; if(j.total>0)percent<<percentOf(j)<<L"%";
     wstring pct=j.state==State::complete?L"100%":j.total>0?percent.str():L"\u2014";
     wstring cells[]={nameOf(j.path),j.finishing?L"Finalizing":stateName(j.state),pct,units(j.received),
-        totalText(j),j.state==State::downloading && !j.finishing?units(j.speed)+L"/s":L"\u2014",priorities[j.priority]};
-    if(i>=ListView_GetItemCount(list)){
+        totalText(j),j.state==State::downloading && !j.finishing?units(j.speed)+L"/s":L"\u2014",priorities[j.priority],timeLeft(j),j.description};
+    if(i<0){
+        // Rebuilds already iterate in display order. A later state change
+        // can also bring an older transfer back into the current filter.
+        i=visibleJobs.size();
+        if(!rebuilding && (newestFirst || size_t(index)+1!=jobs.size())){
+            auto pos=std::lower_bound(visibleJobs.begin(),visibleJobs.end(),index,[](Job* a,int b){
+                return newestFirst?indexOf(a)>b:indexOf(a)<b;
+            });
+            i=pos-visibleJobs.begin();
+        }
+        visibleJobs.insert(visibleJobs.begin()+i,&j);
+        for(size_t n=i;n<visibleJobs.size();++n)visibleJobs[n]->viewIndex=n;
         LVITEMW item{};item.mask=LVIF_TEXT;item.iItem=i;item.pszText=&cells[0][0];ListView_InsertItem(list,&item);
     }
-    for(int c=0;c<7;++c) ListView_SetItemText(list,i,c,&cells[c][0]);
+    for(int c=0;c<int(sizeof(cells)/sizeof(*cells));++c){
+        wchar_t previous[MAX_PATH+1]={};
+        ListView_GetItemText(list,i,c,previous,MAX_PATH+1);
+        if(cells[c]!=previous)ListView_SetItemText(list,i,c,const_cast<wchar_t*>(cells[c].c_str()));
+    }
 }
 int indexOf(Job* j) {
     for(size_t i=0;i<jobs.size();++i)if(jobs[i].get()==j)return i;
     return -1;
+}
+void selectRow(const Job& j){
+    if(j.viewIndex<0)return;
+    ListView_SetItemState(list,j.viewIndex,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+    ListView_EnsureVisible(list,j.viewIndex,FALSE);
+}
+void refreshView(int tab){
+    int before=selected();
+    currentTab=tab;
+    query=lowerCase(value(searchBox));
+    rebuilding=true;
+    SendMessageW(list,WM_SETREDRAW,FALSE,0);
+    for(auto* j:visibleJobs)j->viewIndex=-1;
+    visibleJobs.clear();ListView_DeleteAllItems(list);
+    for(size_t i=0;i<jobs.size();++i)row(newestFirst?jobs.size()-1-i:i);
+    if(before>=0)selectRow(*jobs[before]);
+    SendMessageW(list,WM_SETREDRAW,TRUE,0);
+    InvalidateRect(list,nullptr,TRUE);
+    for(int id=allTab;id<=failedTab;++id)InvalidateRect(GetDlgItem(window,id),nullptr,FALSE);
+    rebuilding=false;actions();
 }
 void updateConnection(Job& job,int id,long long bytes,const wchar_t* state,long long assigned){
     ConnectionUpdate event{id,bytes,state,assigned};
@@ -760,30 +867,22 @@ void pump() {
     }
     actions();
 }
-void enqueue(wstring u, wstring p, bool manual, bool later=false, const wstring& description=L"", std::shared_ptr<PreparedVideo> preparation=nullptr,DWORD resolution=0,bool stream=false,const wstring& ref=L"") {
+void enqueue(wstring u, wstring p, bool later=false, const wstring& description=L"", std::shared_ptr<PreparedVideo> preparation=nullptr,DWORD resolution=0,bool stream=false,const wstring& ref=L"",int priority=1) {
 
-    if(u.find(L"https://")!=0 && u.find(L"http://")!=0){SetWindowTextW(detail,L"Enter an HTTP or HTTPS download URL.");SetFocus(urlBox);return;}
-    if(p.empty()){SetWindowTextW(detail,L"Choose a file using Browse.");SetFocus(browse);return;}
+    if(u.find(L"https://")!=0 && u.find(L"http://")!=0){SetWindowTextW(detail,L"Enter an HTTP or HTTPS download URL.");SetFocus(list);return;}
+    if(p.empty()){SetWindowTextW(detail,L"Choose a file using Browse.");SetFocus(list);return;}
     wchar_t full[MAX_PATH]; DWORD n=GetFullPathNameW(p.c_str(),MAX_PATH,full,nullptr);
     if(!n||n>=MAX_PATH){SetWindowTextW(detail,L"Choose a shorter output path.");return;}
     if((stream||youtubeWatch(u)||!instagramId(u).empty()) && GetFileAttributesW((wstring(full)+L".part").c_str())!=INVALID_FILE_ATTRIBUTES){
         SetWindowTextW(detail,L"Partial file exists. Choose a new name.");return;
     }
     for(auto& j:jobs)if(!_wcsicmp(j->path.c_str(),full)){SetWindowTextW(detail,L"This destination is already in the list. Select its row to resume.");return;}
-    std::unique_ptr<Job> j(new Job);j->referrer=ref;j->stream=stream;j->resolution=resolution;j->url=u;j->path=full;j->description=description;j->preparation=std::move(preparation);if(later)j->state=State::paused;jobs.push_back(std::move(j));
-    int i=jobs.size()-1;row(i);ListView_SetItemState(list,i,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
-    ListView_EnsureVisible(list,i,FALSE);
-    if(manual){SetWindowTextW(urlBox,L"");SetWindowTextW(pathBox,L"");} save();pump();
-}
-void choose() {
-    wchar_t name[MAX_PATH]={};wstring u=value(urlBox);u=u.substr(0,u.find_first_of(L"?#"));
-    wstring base=nameOf(u); if(base.size()<MAX_PATH && base.find_first_of(L"<>:\"|*")==wstring::npos)wcscpy(name,base.c_str());
-    OPENFILENAMEW d{};d.lStructSize=sizeof(d);d.hwndOwner=window;d.lpstrFile=name;d.nMaxFile=MAX_PATH;
-    d.Flags=OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;d.lpstrTitle=L"Save download as";
-    if(GetSaveFileNameW(&d))SetWindowTextW(pathBox,name);
+    std::unique_ptr<Job> j(new Job);j->priority=priority;j->referrer=ref;j->stream=stream;j->resolution=resolution;j->url=u;j->path=full;j->description=description;j->preparation=std::move(preparation);if(later)j->state=State::paused;jobs.push_back(std::move(j));
+    row(jobs.size()-1);selectRow(*jobs.back());
+    save();pump();
 }
 HWND ctl(const wchar_t* cls,const wchar_t* text,DWORD style,int id=0){
-    HWND h=CreateWindowW(cls,text,WS_CHILD|WS_VISIBLE|style,0,0,1,1,window,(HMENU)(INT_PTR)id,GetModuleHandleW(nullptr),nullptr);
+    HWND h=CreateWindowW(cls,text,WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|style,0,0,1,1,window,(HMENU)(INT_PTR)id,GetModuleHandleW(nullptr),nullptr);
     SendMessageW(h,WM_SETFONT,(WPARAM)font,TRUE);return h;
 }
 bool erasePartial(const wstring& path){
@@ -808,7 +907,7 @@ bool clearPartial(const Job& j){
 }
 void forget(int i){
     if(jobs[i]->progressWindow)DestroyWindow(jobs[i]->progressWindow);
-    ListView_DeleteItem(list,i);jobs.erase(jobs.begin()+i);actions();save();
+    detachRow(*jobs[i]);jobs.erase(jobs.begin()+i);actions();save();
 }
 void cancelTransfer(Job& j){
     int i=indexOf(&j);
@@ -823,20 +922,92 @@ void cancelTransfer(Job& j){
     }
     row(i);actions();save();
 }
-void layout(int w,int h) {
-    if(!list)return;
-    int left=24,right=w-24,half=(w-210)/2;
-    MoveWindow(title,left,18,275,40,TRUE);MoveWindow(summary,right-360,28,360,25,TRUE);
-    MoveWindow(urlLabel,left,80,half,20,TRUE);MoveWindow(pathLabel,left+half+12,80,half,20,TRUE);
-    MoveWindow(urlBox,left,104,half,30,TRUE);MoveWindow(pathBox,left+half+12,104,half-58,30,TRUE);
-    MoveWindow(browse,left+2*half-40,102,80,34,TRUE);MoveWindow(add,right-118,102,118,34,TRUE);
-    MoveWindow(pauseButton,left,160,92,32,TRUE);MoveWindow(resumeButton,left+100,160,92,32,TRUE);
-    MoveWindow(folderButton,left+200,160,120,32,TRUE);
-    MoveWindow(removeButton,right-105,160,105,32,TRUE);
-    MoveWindow(list,left,206,w-48,h-258,TRUE);
-    ListView_SetColumnWidth(list,0,std::max(155,w-48-568));
-    MoveWindow(emptyList,left+12,206+(h-258)/2,w-72,32,TRUE);
-    MoveWindow(detail,left,h-39,w-48,29,TRUE);
+wstring settingsPath();
+#include "dashboard.h"
+Removal savedRemoval(){
+    if(history.empty())return Removal::ask;
+    int choice=GetPrivateProfileIntW(L"Dashboard",L"Removal",0,settingsPath().c_str());
+    return choice==1?Removal::entry:choice==2?Removal::file:Removal::ask;
+}
+void saveRemoval(Removal choice){
+    const wchar_t* setting=choice==Removal::ask?nullptr:choice==Removal::file?L"2":L"1";
+    if(history.empty() || !WritePrivateProfileStringW(L"Dashboard",L"Removal",setting,settingsPath().c_str()))
+        MessageBoxW(window,L"Could not save your delete preference.",L"Download Manager",MB_OK|MB_ICONWARNING);
+}
+struct RemovalPrompt {
+    wstring path;
+    bool complete;
+    bool remember=false;
+    Removal choice=Removal::entry;
+};
+INT_PTR CALLBACK removalProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
+    auto prompt=reinterpret_cast<RemovalPrompt*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+    if(msg==WM_INITDIALOG){
+        prompt=reinterpret_cast<RemovalPrompt*>(lp);
+        SetWindowLongPtrW(h,GWLP_USERDATA,lp);
+        SetDlgItemTextW(h,401,prompt->path.c_str());
+        CheckRadioButton(h,402,403,402);
+    }else if(msg==WM_CLOSE || (msg==WM_COMMAND && LOWORD(wp)==IDCANCEL)){
+        EndDialog(h,IDCANCEL);return TRUE;
+    }else if(msg==WM_COMMAND && prompt && LOWORD(wp)==IDOK){
+        prompt->choice=IsDlgButtonChecked(h,403)==BST_CHECKED?Removal::file:Removal::entry;
+        prompt->remember=IsDlgButtonChecked(h,405)==BST_CHECKED;
+        EndDialog(h,IDOK);return TRUE;
+    }else if(msg!=WM_COMMAND || !prompt || (LOWORD(wp)!=402 && LOWORD(wp)!=403))return FALSE;
+    bool file=IsDlgButtonChecked(h,403)==BST_CHECKED;
+    SetDlgItemTextW(h,404,prompt->complete?
+        (file?L"Remove the entry and move the file to the Recycle Bin when available.":L"Keep the file on your computer."):
+        (file?L"Stop the transfer and delete the entry and downloaded data.":L"Stop the transfer and keep downloaded data on disk."));
+    return TRUE;
+}
+bool removeDownloadedFile(const Job& j){
+    if(j.state!=State::complete)return clearPartial(j);
+    if(j.path.empty() || j.path.find_first_of(L"*?")!=wstring::npos || j.path.find(L'\0')!=wstring::npos)return false;
+    DWORD attrs=GetFileAttributesW(j.path.c_str());
+    if(attrs==INVALID_FILE_ATTRIBUTES){
+        DWORD error=GetLastError();
+        return error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND;
+    }
+    if(attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))return false;
+    wstring path=j.path;path.push_back(L'\0'); // Shell expects a double-null-terminated list.
+    SHFILEOPSTRUCTW op{};
+    op.hwnd=window;op.wFunc=FO_DELETE;op.pFrom=path.c_str();
+    constexpr WORD warnIfPermanent=0x4000; // FOF_WANTNUKEWARNING on older MinGW headers
+    op.fFlags=FOF_ALLOWUNDO|FOF_SILENT|FOF_NOCONFIRMATION|FOF_NOERRORUI|warnIfPermanent;
+    return SHFileOperationW(&op)==0 && !op.fAnyOperationsAborted;
+}
+void finishRemoval(Job& job,Removal choice){
+    if(job.running())return;
+    job.cancelling=true;
+    bool removed=choice==Removal::entry || removeDownloadedFile(job);
+    job.cancelling=false;
+    job.pendingRemoval=Removal::ask;
+    int index=indexOf(&job);
+    if(index<0)return;
+    if(!removed){
+        row(index);actions();save();
+        if(!closing)MessageBoxW(window,L"The file could not be removed. The entry was kept.",L"Download Manager",MB_OK|MB_ICONWARNING);
+        return;
+    }
+    forget(index);
+    if(!closing && IsWindowVisible(window))SetFocus(list);
+}
+void requestRemoval(Job* job){
+    if(job->cancelling || closing)return;
+    Removal choice=savedRemoval();
+    RemovalPrompt prompt{job->path,job->state==State::complete};
+    if(choice==Removal::ask){
+        if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(103),window,removalProc,(LPARAM)&prompt)!=IDOK)return;
+        choice=prompt.choice;
+    }
+    // Other jobs may finish or disappear while the modal dialog runs.
+    if(closing || indexOf(job)<0 || job->path!=prompt.path || job->cancelling)return;
+    if(job->running()){
+        job->pendingRemoval=choice;
+        job->cancelling=true;job->requestPause();
+        row(indexOf(job));actions();
+    }else finishRemoval(*job,choice);
+    if(prompt.remember)saveRemoval(choice);
 }
 LRESULT CALLBACK transferProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     auto job=reinterpret_cast<Job*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
@@ -977,10 +1148,10 @@ LRESULT CALLBACK transferProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_COMMAND && LOWORD(wp)==5){
         int i=indexOf(job);
         if(i>=0){
-            ListView_SetItemState(list,i,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
             UINT command=job->state==State::complete?folderId:
                 (job->state==State::paused || job->state==State::failed)?resumeId:pauseId;
-            SendMessageW(window,WM_COMMAND,command,0);
+            // A popup can belong to a transfer hidden by a dashboard filter.
+            SendMessageW(window,WM_APP+8,command,(LPARAM)job);
         }
         return 0;
     }
@@ -1247,6 +1418,54 @@ bool occupied(const wstring& path){
         GetFileAttributesW((path+L".part").c_str())!=INVALID_FILE_ATTRIBUTES ||
         std::any_of(jobs.begin(),jobs.end(),[&](const std::unique_ptr<Job>& j){return !_wcsicmp(path.c_str(),j->path.c_str());});
 }
+bool hasTransferData(const wstring& path){
+    for(const auto* suffix:{L".part",L".part.state",L".part.lock",L".part.ytdl",L".dm-transfer"}){
+        if(GetFileAttributesW((path+suffix).c_str())!=INVALID_FILE_ATTRIBUTES)return true;
+    }
+    return false;
+}
+void redownload(Job& original){
+    const auto slash=original.path.find_last_of(L"\\/");
+    const wstring folder=original.path.substr(0,slash+1);
+    const DWORD attrs=GetFileAttributesW(folder.c_str());
+    if(attrs==INVALID_FILE_ATTRIBUTES || !(attrs&FILE_ATTRIBUTE_DIRECTORY)){
+        MessageBoxW(window,L"The original download folder is unavailable.",L"Re-download",MB_ICONWARNING);
+        return;
+    }
+    // A missing completed file can use its original row and path. Never resume
+    // stale bytes or share a staging directory with an existing transfer.
+    if(original.state==State::complete && GetFileAttributesW(original.path.c_str())==INVALID_FILE_ATTRIBUTES &&
+       GetLastError()==ERROR_FILE_NOT_FOUND && !hasTransferData(original.path)){
+        if(original.progressWindow)DestroyWindow(original.progressWindow);
+        original.connections.clear();original.attemptBase=0;original.samples.clear();
+        original.received=0;original.total=-1;original.speed=0;
+        original.finishing=false;original.estimated=false;original.legacyMedia=false;
+        original.preparation.reset();original.error.clear();original.state=State::queued;
+        row(indexOf(&original));save();pump();showTransfer(original);
+        return;
+    }
+    wstring name=nameOf(original.path);
+    auto dot=name.find_last_of(L'.');
+    if(dot==0)dot=wstring::npos;
+    if(dot!=wstring::npos && dot>=4 && !_wcsicmp(name.substr(dot-4,4).c_str(),L".tar"))dot-=4;
+    wstring stem=name.substr(0,dot),ext=dot==wstring::npos?L"":name.substr(dot);
+    for(int i=1;i<10000;++i){
+        std::wostringstream suffix;suffix<<L" ("<<i<<L")"<<ext;
+        size_t reserved=folder.size()+suffix.str().size()+(mediaJob(original)?48:13);
+        if(reserved>=MAX_PATH)break;
+        wstring base=stem.substr(0,MAX_PATH-reserved);
+        if(!base.empty() && base.back()>=0xd800 && base.back()<=0xdbff)base.pop_back();
+        if(base.empty())break;
+        wstring path=folder+base+suffix.str();
+        if(occupied(path) || hasTransferData(path))continue;
+        auto count=jobs.size();
+        enqueue(original.url,path,false,original.description,nullptr,original.resolution,
+                original.stream,original.referrer,original.priority);
+        if(jobs.size()>count)showTransfer(*jobs.back());
+        return;
+    }
+    MessageBoxW(window,L"Could not create a new file name in the original folder.",L"Re-download",MB_ICONWARNING);
+}
 void proposePath(HWND h,const DownloadInfo& info){
     int category=SendDlgItemMessageW(h,202,CB_GETCURSEL,0,0);
     wchar_t remembered[MAX_PATH]={};
@@ -1332,7 +1551,7 @@ INT_PTR CALLBACK infoProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     }
     bool original=!size && !info->direct.empty();
     size_t before=jobs.size();
-    enqueue(original?info->direct:info->url,path,false,id==208,value(GetDlgItem(h,206)),
+    enqueue(original?info->direct:info->url,path,id==208,value(GetDlgItem(h,206)),
             id==IDOK && !original?info->preparation:nullptr,size,info->stream,info->referrer);
     if(jobs.size()==before){SetDlgItemTextW(h,207,L"Could not add this file. Check the destination.");return TRUE;}
     int category=SendDlgItemMessageW(h,202,CB_GETCURSEL,0,0);
@@ -1347,12 +1566,6 @@ int promptDownload(const wstring& url,const wstring& name,bool browserFile,const
     DownloadInfo info{url,titledName(title,name),folder,browserFile};CoTaskMemFree(folder);
     info.useMetadata=title.empty();
     if(!manual && trayReady && IsWindowVisible(window))ShowWindow(window,SW_HIDE);
-    if(manual){
-        wstring path=value(pathBox);
-        if(!nameOf(path).empty()){info.name=nameOf(path);info.useMetadata=false;}
-        auto slash=path.find_last_of(L"\\/");
-        if(slash!=wstring::npos)info.folder=path.substr(0,slash+1);
-    }
     info.direct=direct;
     info.stream=stream;info.referrer=ref;
     if(stream || youtubeWatch(url) || !instagramId(url).empty()){
@@ -1380,13 +1593,114 @@ int captureFile(wstring payload){
        (url.find(L"https://")!=0 && url.find(L"http://")!=0))return false;
     return promptDownload(url,name,true);
 }
+void dashboardMenu(int id){
+    HWND button=GetDlgItem(window,id);
+    RECT rc{};GetWindowRect(button,&rc);
+    HMENU menu=CreatePopupMenu();
+    int sel=selected();
+    Job* j=sel>=0?jobs[sel].get():nullptr;
+    auto option=[&](int command,const wchar_t* label,bool enabled=true){
+        HWND tool=GetDlgItem(window,command);
+        bool ok=enabled && (!tool || IsWindowEnabled(tool));
+        AppendMenuW(menu,MF_STRING|(ok?MF_ENABLED:MF_GRAYED),command,label);
+    };
+    auto divider=[&](){AppendMenuW(menu,MF_SEPARATOR,0,nullptr);};
+    switch(id){
+    case tasksMenu:
+        option(addId,L"&Add URL...\tCtrl+N");option(redownloadId,L"&Re-download");
+        divider();option(removeId,L"&Delete...\tDel");option(clearDoneId,L"Clear completed entries...");
+        break;
+    case fileMenu:
+        option(openId,L"&Open",j && j->state==State::complete);option(folderId,L"Open &folder");
+        option(detailsId,L"Show &progress\tEnter");break;
+    case downloadsMenu:
+        option(resumeId,L"&Resume / Retry");option(pauseId,L"&Pause");
+        option(cancelId,L"&Cancel download",j && !j->cancelling && j->state!=State::complete);
+        divider();option(resumeAllId,L"Resume all paused");option(pauseAllId,L"Pause all downloads");break;
+    case viewMenu:
+        option(findId,L"&Search\tCtrl+F");option(themeId,isLight?L"Dark mode":L"Light mode");
+        option(newestId,L"Newest first");
+        CheckMenuItem(menu,newestId,MF_BYCOMMAND|(newestFirst?MF_CHECKED:MF_UNCHECKED));
+        divider();
+        for(int tab=allTab;tab<=failedTab;++tab)option(tab,value(GetDlgItem(window,tab)).c_str());
+        CheckMenuRadioItem(menu,allTab,failedTab,currentTab,MF_BYCOMMAND);
+        divider();option(resetDeleteId,L"Reset delete choice",savedRemoval()!=Removal::ask);
+        break;
+    case priorityId:
+        if(!j){DestroyMenu(menu);return;}
+        for(int k=0;k<3;++k)option(priorityLowId+k,priorities[k]);
+        CheckMenuRadioItem(menu,priorityLowId,priorityHighId,priorityLowId+j->priority,MF_BYCOMMAND);break;
+    case helpMenu:option(shortcutsId,L"Keyboard shortcuts");break;
+    }
+    int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_LEFTALIGN,rc.left,rc.bottom,0,window,nullptr);
+    DestroyMenu(menu);
+    if(!cmd || closing)return;
+    // The clicked transfer may have left the filtered view while the menu was open.
+    if(cmd==openId || cmd==detailsId || cmd==redownloadId || cmd==removeId || cmd==folderId ||
+       cmd==pauseId || cmd==resumeId || cmd==cancelId || (cmd>=priorityLowId && cmd<=priorityHighId)){
+        if(selected()<0 || jobs[selected()].get()!=j)return;
+    }
+    SendMessageW(window,WM_COMMAND,cmd,0);
+}
+void changeAll(bool pause){
+    for(size_t i=0;i<jobs.size();++i){
+        Job& j=*jobs[i];
+        if(j.cancelling)continue;
+        if(pause && j.state==State::queued)j.state=State::paused;
+        else if(pause && j.state==State::downloading)j.requestPause();
+        else if(!pause && j.state==State::paused)j.state=State::queued;
+        else continue;
+        row(i);
+    }
+    save();pump();
+}
+void clearCompleted(){
+    if(MessageBoxW(window,L"Remove all completed entries from the entire history?\nFiles will stay on disk.",
+            L"Clear completed downloads",MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON2)!=IDYES || closing)return;
+    rebuilding=true;
+    for(size_t n=jobs.size();n>0;--n){
+        Job& j=*jobs[n-1];
+        if(j.state!=State::complete || j.cancelling)continue;
+        if(j.progressWindow)DestroyWindow(j.progressWindow);
+        detachRow(j);jobs.erase(jobs.begin()+n-1);
+    }
+    rebuilding=false;save();actions();SetFocus(list);
+}
+INT_PTR CALLBACK addressProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
+    if(msg==WM_INITDIALOG){
+        SetWindowLongPtrW(h,GWLP_USERDATA,lp);prompts.push_back(h);
+        SendDlgItemMessageW(h,501,EM_SETLIMITTEXT,16384,0);
+        return TRUE;
+    }
+    if(msg==WM_NCDESTROY)prompts.erase(std::remove(prompts.begin(),prompts.end(),h),prompts.end());
+    if(msg==WM_CLOSE || (msg==WM_COMMAND && LOWORD(wp)==IDCANCEL)){EndDialog(h,IDCANCEL);return TRUE;}
+    if(msg!=WM_COMMAND || LOWORD(wp)!=IDOK)return FALSE;
+    wstring url=value(GetDlgItem(h,501));
+    auto first=url.find_first_not_of(L" \t\r\n");
+    if(first!=wstring::npos)url=url.substr(first,url.find_last_not_of(L" \t\r\n")-first+1);
+    size_t host=url.find(L"https://")==0?8:url.find(L"http://")==0?7:0;
+    if(!host || url.size()<=host || url.find_first_of(L" \r\n\t")!=wstring::npos || url[host]==L'/'){
+        SetDlgItemTextW(h,502,L"Enter a valid HTTP or HTTPS download link.");SetFocus(GetDlgItem(h,501));return TRUE;
+    }
+    *reinterpret_cast<wstring*>(GetWindowLongPtrW(h,GWLP_USERDATA))=url;
+    EndDialog(h,IDOK);return TRUE;
+}
+void addAddress(){
+    wstring url;
+    if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(104),window,addressProc,(LPARAM)&url)!=IDOK || closing)return;
+    wstring ig=instagramId(url),path=url.substr(0,url.find_first_of(L"?#"));
+    wstring name=path.find(L'/',path.find(L"://")+3)==wstring::npos?L"":safeTitle(nameOf(path));
+    if(youtubeWatch(url))name=L"YouTube - "+url.substr(url.size()-11)+L".mp4";
+    else if(!ig.empty())name=L"Instagram - "+ig+L".mp4";
+    promptDownload(url,name.empty()?L"download":name,false,L"",true);
+}
 LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(taskbarCreated && msg==taskbarCreated && !closing){installTray(hwnd);return 0;}
     switch(msg) {
     case WM_APP+6:return closing?0:0x444D5101;
     case WM_APP+7:return closing?0:0x444D4D01;
     case showManagerMsg:showManager(hwnd);return 0;
-    case WM_TIMER:if(wp==10 && !closing)installTray(hwnd);if(wp==12)expirePreviews();if(wp==13 && !closing)balanceBandwidth();return 0;
+    case WM_TIMER:if(wp==10 && !closing)installTray(hwnd);if(wp==12)expirePreviews();if(wp==13 && !closing){balanceBandwidth();updateTotalSpeed();}return 0;
     case trayMsg:
         if(!closing && wp==1){
             if(lp==WM_LBUTTONUP || lp==WM_LBUTTONDBLCLK)showManager(hwnd);
@@ -1398,52 +1712,51 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         break;
     case WM_CREATE:{
         window=hwnd;
-        title=ctl(L"Static",L"Downloads",0);SendMessageW(title,WM_SETFONT,(WPARAM)hero,TRUE);
-        summary=ctl(L"Static",L"",SS_RIGHT);urlLabel=ctl(L"Static",L"Download URL",0);pathLabel=ctl(L"Static",L"Save as",0);
-        urlBox=ctl(L"Edit",L"",WS_TABSTOP|ES_AUTOHSCROLL|WS_BORDER);pathBox=ctl(L"Edit",L"",WS_TABSTOP|ES_AUTOHSCROLL|WS_BORDER);
-        for(HWND h:{urlBox,pathBox})SendMessageW(h,EM_SETMARGINS,EC_LEFTMARGIN,8);
-        browse=ctl(L"Button",L"Browse...",BS_OWNERDRAW|WS_TABSTOP,browseId);
-        add=ctl(L"Button",L"+ Add URL",BS_OWNERDRAW|WS_TABSTOP,addId);
-        pauseButton=ctl(L"Button",L"Pause",BS_OWNERDRAW|WS_TABSTOP,pauseId);
-        resumeButton=ctl(L"Button",L"Resume",BS_OWNERDRAW|WS_TABSTOP,resumeId);
-        folderButton=ctl(L"Button",L"Open folder",BS_OWNERDRAW|WS_TABSTOP,folderId);
-        removeButton=ctl(L"Button",L"Remove",BS_OWNERDRAW|WS_TABSTOP,removeId);
-        list=ctl(WC_LISTVIEWW,L"",LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS|WS_TABSTOP);
+        summary=ctl(L"Static",L"",SS_RIGHT);totalSpeed=ctl(L"Static",L"",SS_RIGHT);
+        createDashboardTools();
+        searchProc=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(searchBox,GWLP_WNDPROC,(LONG_PTR)searchHint));
+        list=ctl(WC_LISTVIEWW,L"",LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_OWNERDRAWFIXED|LVS_NOSORTHEADER|WS_TABSTOP);
         ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_LABELTIP);
-        ListView_SetBkColor(list,panel);ListView_SetTextBkColor(list,panel);ListView_SetTextColor(list,ink);
-        const wchar_t* labels[]={L"File name",L"Status",L"Progress",L"Received",L"Size",L"Speed",L"Priority"};
-        int widths[]={280,105,80,95,90,95,82};
-        for(int i=0;i<7;++i){LVCOLUMNW col{};col.mask=LVCF_TEXT|LVCF_WIDTH;col.cx=widths[i];col.pszText=const_cast<wchar_t*>(labels[i]);ListView_InsertColumn(list,i,&col);}
+        for(int i=0;i<columnCount;++i){LVCOLUMNW col{};col.mask=LVCF_TEXT|LVCF_WIDTH;col.cx=100;col.pszText=const_cast<wchar_t*>(headings[i]);ListView_InsertColumn(list,i,&col);}
+        HWND header=ListView_GetHeader(list);
+        if(header)headerProc=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(header,GWLP_WNDPROC,(LONG_PTR)dashboardHeader));
         SetTimer(hwnd,13,1000,nullptr);
-        emptyList=ctl(L"Static",L"No downloads yet",SS_CENTER);
-        detail=ctl(L"Static",L"",SS_PATHELLIPSIS);load();for(size_t i=0;i<jobs.size();++i)row(i);
-        actions();SetFocus(urlBox);return 0;
+        emptyList=ctl(L"Static",L"",SS_CENTER);
+        detail=ctl(L"Static",L"",SS_PATHELLIPSIS|SS_NOPREFIX);
+        for(HWND control:{summary,detail,list,searchBox,emptyList})SendMessageW(control,WM_SETFONT,(WPARAM)uiText,FALSE);
+        SendMessageW(totalSpeed,WM_SETFONT,(WPARAM)uiStrong,FALSE);
+        applyTheme(isLight);
+        newestFirst=!history.empty() && GetPrivateProfileIntW(L"Dashboard",L"NewestFirst",0,settingsPath().c_str())==1;
+        load();refreshView(allTab);SetFocus(list);return 0;
     }
     case WM_SIZE:
         if(wp==SIZE_MINIMIZED){if(trayReady)ShowWindow(hwnd,SW_HIDE);}
         else layout(LOWORD(lp),HIWORD(lp));
         return 0;
-    case WM_GETMINMAXINFO:((MINMAXINFO*)lp)->ptMinTrackSize=POINT{760,420};return 0;
+    case WM_GETMINMAXINFO:((MINMAXINFO*)lp)->ptMinTrackSize=POINT{944,450};return 0;
+    case WM_ERASEBKGND:return TRUE;
+    case WM_PAINT:paintDashboard(hwnd);return 0;
+    case WM_MEASUREITEM:{
+        auto measure=reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+        if(measure->CtlType==ODT_LISTVIEW){measure->itemHeight=29;return TRUE;}
+        break;
+    }
     case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:{
         bool edit=msg==WM_CTLCOLOREDIT;HDC dc=(HDC)wp;
-        SetTextColor(dc,edit||(HWND)lp==title?ink:muted);bool surface=edit || (HWND)lp==emptyList;SetBkColor(dc,surface?panel:bg);
+        SetTextColor(dc,(HWND)lp==totalSpeed?colors.accent:edit?colors.text:colors.subtle);
+        bool surface=edit || (HWND)lp==emptyList;SetBkColor(dc,surface?colors.surface:colors.canvas);
         return (LRESULT)(surface?field:background);
     }
     case WM_DRAWITEM:{
-        auto d=(DRAWITEMSTRUCT*)lp;if(d->CtlType!=ODT_BUTTON)break;
-        bool primary=d->hwndItem==add,disabled=d->itemState&ODS_DISABLED;
-        HDC dc=d->hDC;RECT r=d->rcItem;FillRect(dc,&r,background);
-        HBRUSH b=CreateSolidBrush(primary?mint:(d->itemState&ODS_SELECTED)?RGB(64,80,100):panel);
-        auto old=SelectObject(dc,b);auto pen=SelectObject(dc,GetStockObject(NULL_PEN));
-        RoundRect(dc,r.left,r.top,r.right,r.bottom,9,9);SelectObject(dc,pen);SelectObject(dc,old);DeleteObject(b);
-        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,disabled?RGB(111,123,141):primary?bg:ink);
-        auto text=value(d->hwndItem);DrawTextW(dc,text.c_str(),-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-        if(d->itemState&ODS_FOCUS){InflateRect(&r,-3,-3);DrawFocusRect(dc,&r);}return TRUE;
+        auto d=reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        if(d->CtlType==ODT_BUTTON){dashboardButton(*d);return TRUE;}
+        if(d->CtlType==ODT_LISTVIEW && d->hwndItem==list){dashboardRow(*d);return TRUE;}
+        break;
     }
     case WM_CONTEXTMENU:{
         if((HWND)wp!=list || closing)break;
         POINT pt{short(LOWORD(lp)),short(HIWORD(lp))};
-        int i=selected();
+        int i=ListView_GetNextItem(list,-1,LVNI_SELECTED);
         if(pt.x==-1 && pt.y==-1){
             RECT rc{};if(i<0 || !ListView_GetItemRect(list,i,&rc,LVIR_BOUNDS))return 0;
             pt={rc.left+24,rc.bottom};ClientToScreen(list,&pt);
@@ -1452,7 +1765,8 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             i=ListView_SubItemHitTest(list,&hit);if(i<0)return 0;
             ListView_SetItemState(list,i,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
         }
-        Job* target=jobs[i].get();
+        if(size_t(i)>=visibleJobs.size())return 0;
+        Job* target=visibleJobs[i];
         State state=target->state;
         HMENU menu=CreatePopupMenu();
         auto item=[&](UINT id,const wchar_t* text,bool enabled=true){
@@ -1460,6 +1774,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         };
         item(openId,L"&Open",state==State::complete);
         item(folderId,L"Open &folder");item(detailsId,L"Show &progress");
+        item(redownloadId,L"&Re-download",!target->cancelling && !target->url.empty());
         if(state!=State::complete){
             HMENU priorityMenu=CreatePopupMenu();
             for(int k=0;k<3;++k)AppendMenuW(priorityMenu,MF_STRING,priorityLowId+k,priorities[k]);
@@ -1470,29 +1785,53 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         item(pauseId,L"Pause",state==State::queued || state==State::downloading);
         item(resumeId,state==State::failed?L"Retry":L"Resume",state==State::failed || state==State::paused);
         item(cancelId,L"Cancel download",state!=State::complete && !target->cancelling);
-        item(removeId,L"Remove from list",!target->running());
+        item(removeId,L"Remove...\tDel",!target->cancelling);
+        if(savedRemoval()!=Removal::ask)item(resetDeleteId,L"Reset delete choice");
         int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
         DestroyMenu(menu);
         if(cmd && selected()>=0 && jobs[selected()].get()==target)SendMessageW(hwnd,WM_COMMAND,cmd,0);
         return 0;
     }
     case WM_NOTIFY:if(((NMHDR*)lp)->hwndFrom==list && ((NMHDR*)lp)->code==NM_DBLCLK && selected()>=0)showTransfer(*jobs[selected()]);if(((NMHDR*)lp)->hwndFrom==list && ((NMHDR*)lp)->code==LVN_ITEMCHANGED)actions();return 0;
+    case WM_APP+8: // Transfer popup, independent of the current selection.
     case WM_COMMAND:{
         if(closing)return 0;
-        int id=LOWORD(wp),i=selected();
-        if(id==browseId)choose();
-        if(id==addId){
-            wstring url=value(urlBox),ig=instagramId(url);
-            if(youtubeWatch(url) || !ig.empty()){
-                wstring name=ig.empty()?L"YouTube - "+url.substr(url.size()-11)+L".mp4":L"Instagram - "+ig+L".mp4";
-                if(promptDownload(url,name,false,L"",true)==1){
-                    SetWindowTextW(urlBox,L"");SetWindowTextW(pathBox,L"");
-                }
-            }else enqueue(url,value(pathBox),true);
+        if(msg==WM_COMMAND && searchBox && (HWND)lp==searchBox){
+            if(HIWORD(wp)==EN_CHANGE)refreshView(currentTab);
+            if(HIWORD(wp)==EN_SETFOCUS || HIWORD(wp)==EN_KILLFOCUS){
+                InvalidateRect(hwnd,&searchFrame,FALSE);InvalidateRect(searchBox,nullptr,TRUE);
+            }
             return 0;
+        }
+        if(LOWORD(wp)==themeId){
+            applyTheme(!isLight);
+            if(!history.empty() && !WritePrivateProfileStringW(L"Dashboard",L"Theme",isLight?L"1":L"0",settingsPath().c_str()))
+                SetWindowTextW(detail,L"Could not save the theme preference.");
+            return 0;
+        }
+        int id=LOWORD(wp),i=msg==WM_APP+8?indexOf(reinterpret_cast<Job*>(lp)):selected();
+        if(id==resetDeleteId){saveRemoval(Removal::ask);return 0;}
+        if(id==newestId){
+            newestFirst=!newestFirst;refreshView(currentTab);
+            if(!history.empty() && !WritePrivateProfileStringW(L"Dashboard",L"NewestFirst",newestFirst?L"1":L"0",settingsPath().c_str()))
+                SetWindowTextW(detail,L"Could not save sort preference.");
+            return 0;
+        }
+        if((id>=tasksMenu && id<=helpMenu) || id==priorityId){dashboardMenu(id);return 0;}
+        if(id>=allTab && id<=failedTab){refreshView(id);SetFocus(list);return 0;}
+        if(id==addId){addAddress();return 0;}
+        if(id==findId){SetFocus(searchBox);SendMessageW(searchBox,EM_SETSEL,0,-1);return 0;}
+        if(id==pauseAllId || id==resumeAllId){changeAll(id==pauseAllId);return 0;}
+        if(id==clearDoneId){clearCompleted();return 0;}
+        if(id==shortcutsId){
+            MessageBoxW(hwnd,L"Ctrl+N     Add URL\nCtrl+F      Search downloads\nEsc           Clear search\nEnter        Show progress for the selected file\nDelete      Remove selected download",
+                L"Keyboard shortcuts",MB_OK|MB_ICONINFORMATION);return 0;
         }
         if(i<0 || size_t(i)>=jobs.size())return 0;
         Job& j=*jobs[i];
+        if(id==removeId){requestRemoval(&j);return 0;}
+        if(j.cancelling)return 0;
+        if(id==redownloadId){redownload(j);return 0;}
         if(id>=priorityLowId && id<=priorityHighId){
             j.priority=id-priorityLowId;
             if(j.progressWindow)SendDlgItemMessageW(j.progressWindow,11,CB_SETCURSEL,j.priority,0);
@@ -1522,7 +1861,6 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             if(j.state==State::queued)j.state=State::paused;
             else if(j.running())j.requestPause();
         } else if(id==resumeId && (j.state==State::paused || j.state==State::failed)){j.state=State::queued;pump();}
-        else if(id==removeId && !j.running()){forget(i);return 0;}
         else return 0;
         row(i);actions();save();return 0;
     }
@@ -1560,7 +1898,8 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         }
         finished->finishing=false;
         if(finished->state==State::complete){finished->estimated=false;finished->total=finished->received=fileSize(finished->path);}
-        if(finished->cancelling && finished->state!=State::complete)cancelTransfer(*finished);
+        if(finished->pendingRemoval!=Removal::ask)finishRemoval(*finished,finished->pendingRemoval);
+        else if(finished->cancelling && finished->state!=State::complete)cancelTransfer(*finished);
         else{
             finished->cancelling=false;row(indexOf(finished));actions();save();
             if(!closing && finished->state==State::complete)showComplete(*finished);
@@ -1652,22 +1991,44 @@ int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPSTR args,int show) {
     taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
     InitCommonControls();initHistory();
     font=CreateFontW(-16,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
-    hero=CreateFontW(-32,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
-    background=CreateSolidBrush(bg);field=CreateSolidBrush(panel);
-    WNDCLASSW wc{};wc.hInstance=instance;wc.lpfnWndProc=proc;wc.lpszClassName=L"DownloadManagerLibrary";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.hbrBackground=background;
+    uiText=CreateFontW(-15,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+    uiStrong=CreateFontW(-14,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+    uiIcon=CreateFontW(-15,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe MDL2 Assets");
+    isLight=!history.empty() && GetPrivateProfileIntW(L"Dashboard",L"Theme",0,settingsPath().c_str())==1;
+    WNDCLASSW wc{};wc.hInstance=instance;wc.lpfnWndProc=proc;wc.lpszClassName=L"DownloadManagerLibrary";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));
     RegisterClassW(&wc);
     WNDCLASSW transfer=wc;transfer.lpfnWndProc=transferProc;transfer.lpszClassName=L"DownloadTransfer";transfer.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);RegisterClassW(&transfer);
-    HWND h=CreateWindowW(wc.lpszClassName,L"Download Manager",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,990,620,nullptr,nullptr,instance,nullptr);
+    HWND h=CreateWindowW(wc.lpszClassName,L"Download Manager",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1190,710,nullptr,nullptr,instance,nullptr);
     if(!h)return 1;
     installTray(h);
     if(!popup)ShowWindow(h,show);MSG m;
     while(GetMessageW(&m,nullptr,0,0)>0){
+        if(m.message==WM_KEYDOWN && GetAncestor(m.hwnd,GA_ROOT)==h && IsWindowEnabled(h)){
+            if((GetKeyState(VK_CONTROL)&0x8000) && (m.wParam=='N' || m.wParam=='F')){
+                if(!(m.lParam&(1L<<30)))SendMessageW(h,WM_COMMAND,m.wParam=='N'?addId:findId,0);
+                continue;
+            }
+            if(m.wParam==VK_ESCAPE && (m.hwnd==searchBox || !query.empty())){
+                SetWindowTextW(searchBox,L"");SetFocus(list);continue;
+            }
+            if(m.wParam==VK_RETURN && m.hwnd==searchBox){
+                SetFocus(list);if(!visibleJobs.empty())selectRow(*visibleJobs.front());continue;
+            }
+            if(m.wParam==VK_RETURN && m.hwnd==list){SendMessageW(h,WM_COMMAND,detailsId,0);continue;}
+        }
+        if(m.hwnd==list && m.message==WM_KEYDOWN && m.wParam==VK_DELETE){
+            // One physical press removes at most one entry, even with a saved choice.
+            if(!(m.lParam&(1L<<30)))SendMessageW(h,WM_COMMAND,removeId,0);
+            continue;
+        }
         HWND root=GetAncestor(m.hwnd,GA_ROOT);
         HWND dialog=root && GetPropW(root,L"DMCompletion")?root:h;
         if(!IsDialogMessageW(dialog,&m)){TranslateMessage(&m);DispatchMessageW(&m);}
     }
-    DeleteObject(font);DeleteObject(hero);DeleteObject(background);DeleteObject(field);CloseHandle(guard);return 0;
+    DeleteObject(uiText);DeleteObject(uiStrong);DeleteObject(uiIcon);
+    for(auto& entry:icons)if(entry.second)DestroyIcon(entry.second);
+    DeleteObject(font);DeleteObject(background);DeleteObject(field);CloseHandle(guard);return 0;
 }
 
 
