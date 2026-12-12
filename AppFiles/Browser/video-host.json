@@ -1,0 +1,9 @@
+{
+  "name": "local.download_manager.video",
+  "description": "Download Manager video queue",
+  "type": "stdio",
+  "path": "VideoBridge.exe",
+  "allowed_origins": [
+    "chrome-extension://afpdhjbdggoonekbambbhflohmkkdebn/"
+  ]
+}

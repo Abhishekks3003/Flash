@@ -1,0 +1,49 @@
+{
+  "manifest_version": 3,
+  "name": "Download Manager for Video",
+  "version": "1.5.9",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuEAYnnvIfcF8afCA24fpVMArL7NaP+KJfulBkc91w9KKvoijlgpTe5NRJiS+8AxwyPoYIDfF6LZHR8TjPEwNu6CyPEqrdObkbU/jMYvGzL6jJaPH1ID5bkZ6Kg+N/TdYzz7/8A5Z9yOT0SgM5/oacd0tWjop/WFwPNQ7mTWLedQKqV6fS8h7sjGXlZAUrzwtXyfYsl5/ddO4hhKtzC13LTVKTprpizX4I3WHttYS1MKS2uQdIsl5nmUDTwpx1upHRgBnlDufNMNlRfhdGE366pVHL2oi0OdG4K72D1nKwpP5P4dc/OJhEYvxKAXVFzSEljtfJF7xc8efGioYGvAMLwIDAQAB",
+  "permissions": [
+    "nativeMessaging", "downloads", "storage"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "all_frames": true,
+      "match_about_blank": true,
+      "js": ["player-sources.js"],
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://youtube.com/*"],
+      "js": ["youtube-quality.js"],
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.instagram.com/*", "https://instagram.com/*", "https://m.instagram.com/*"],
+      "js": ["story-media.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "all_frames": true,
+      "match_about_blank": true,
+      "js": [
+        "player.js"
+      ]
+    }
+  ]
+}
+
+
+
+
+
+
