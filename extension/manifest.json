@@ -1,11 +1,28 @@
 {
   "manifest_version": 3,
-  "name": "Download Manager for Video",
-  "version": "1.5.9",
+  "name": "Flash Download Manager",
+  "short_name": "Flash",
+  "description": "Send files and videos to Flash Download Manager for Windows.",
+  "version": "1.8.0",
+  "icons": {
+    "16": "icons/flash-16.png",
+    "32": "icons/flash-32.png",
+    "48": "icons/flash-48.png",
+    "128": "icons/flash-128.png"
+  },
+  "action": {
+    "default_title": "Flash Download Manager",
+    "default_icon": {
+      "16": "icons/flash-16.png",
+      "24": "icons/flash-24.png",
+      "32": "icons/flash-32.png"
+    }
+  },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuEAYnnvIfcF8afCA24fpVMArL7NaP+KJfulBkc91w9KKvoijlgpTe5NRJiS+8AxwyPoYIDfF6LZHR8TjPEwNu6CyPEqrdObkbU/jMYvGzL6jJaPH1ID5bkZ6Kg+N/TdYzz7/8A5Z9yOT0SgM5/oacd0tWjop/WFwPNQ7mTWLedQKqV6fS8h7sjGXlZAUrzwtXyfYsl5/ddO4hhKtzC13LTVKTprpizX4I3WHttYS1MKS2uQdIsl5nmUDTwpx1upHRgBnlDufNMNlRfhdGE366pVHL2oi0OdG4K72D1nKwpP5P4dc/OJhEYvxKAXVFzSEljtfJF7xc8efGioYGvAMLwIDAQAB",
   "permissions": [
-    "nativeMessaging", "downloads", "storage"
+    "nativeMessaging", "downloads", "storage", "webRequest"
   ],
+  "host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "worker.js"
   },
@@ -18,7 +35,8 @@
       "world": "MAIN"
     },
     {
-      "matches": ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://youtube.com/*"],
+      "matches": ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://youtube.com/*", "https://www.youtube-nocookie.com/*", "https://youtube-nocookie.com/*"],
+      "all_frames": true,
       "js": ["youtube-quality.js"],
       "world": "MAIN"
     },

@@ -21,8 +21,24 @@ int submit(std::string& reply) {
     if(!count)return false;
     std::wstring url(count,0);
     MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),bytes.size(),&url[0],count);
+    // Theme probes must never launch the application or start a transfer.
+    if(url==L"THEME"){
+        DWORD_PTR mode=0;
+        if(HWND app=FindWindowW(L"DownloadManagerLibrary",nullptr))
+            SendMessageTimeoutW(app,WM_APP+19,0,0,SMTO_ABORTIFHUNG,250,&mode);
+        if(mode!=1 && mode!=2){
+            wchar_t dir[MAX_PATH];
+            DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",dir,MAX_PATH);
+            if(!n || n>=MAX_PATH)return false;
+            auto path=std::wstring(dir)+L"\\DownloadManager\\library.dat.ini";
+            mode=GetPrivateProfileIntW(L"Dashboard",L"Theme",1,path.c_str())?1:2;
+        }
+        reply=mode==1?R"({"theme":"light"})":R"({"theme":"dark"})";
+        return true;
+    }
     bool file=url.compare(0,5,L"FILE\n")==0;
-    bool query=url.compare(0,5,L"LIST\n")==0;
+    bool warm=url.compare(0,5,L"WARM\n")==0;
+    bool query=warm || url.compare(0,5,L"LIST\n")==0;
     DWORD picked=0;
     if(file || query)url.erase(0,5);
     else if(url.compare(0,5,L"PICK\n")==0){
@@ -38,6 +54,10 @@ int submit(std::string& reply) {
     if(media)url.erase(0,6);
     if(!file && url.find(L"https://")!=0 && url.find(L"http://")!=0)return false;
     HWND app=FindWindowW(L"DownloadManagerLibrary",nullptr);
+    if(warm && !app){
+        reply=R"({"cold":true})";
+        return true;
+    }
     if(!app){
         wchar_t path[MAX_PATH];
         if(!GetModuleFileNameW(nullptr,path,MAX_PATH))return false;
@@ -50,7 +70,7 @@ int submit(std::string& reply) {
     if(media){
         DWORD_PTR supported=0;
         if(!SendMessageTimeoutW(app,WM_APP+7,0,0,SMTO_ABORTIFHUNG,2500,&supported) || supported!=0x444D4D01){
-            reply=R"({"ok":false,"sizes":[],"error":"Tray: Exit Download Manager, then reopen it"})";
+            reply=R"({"ok":false,"sizes":[],"error":"Tray: Exit Flash Download Manager, then reopen it"})";
             return false;
         }
         data.dwData=0x4D454431;
@@ -59,7 +79,7 @@ int submit(std::string& reply) {
     if(query || picked){
         DWORD_PTR version=0;
         if(!SendMessageTimeoutW(app,WM_APP+6,0,0,SMTO_ABORTIFHUNG,2500,&version) || version!=0x444D5101){
-            reply=R"({"ok":false,"sizes":[],"error":"Tray: Exit Download Manager, then reopen it"})";
+            reply=R"({"ok":false,"sizes":[],"error":"Tray: Exit Flash Download Manager, then reopen it"})";
             return false;
         }
     }

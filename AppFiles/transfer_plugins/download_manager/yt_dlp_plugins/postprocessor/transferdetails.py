@@ -64,6 +64,10 @@ class _DownloadPacer:
 
 
 class TransferDetailsPP(PostProcessor):
+    def __init__(self, downloader=None, ceiling=32):
+        super().__init__(downloader)
+        self.ceiling = max(1, min(32, int(ceiling)))
+
     def run(self, info):
         downloader = self._downloader
         if getattr(downloader, "_dm_tracks_requests", False):
@@ -95,6 +99,8 @@ class TransferDetailsPP(PostProcessor):
 
         def progress(event):
             nonlocal last_report
+            if not last_report and sys.stdout:
+                sys.stdout.flush()  # Finish writing the resume snapshot before a pause.
             status = event.get('status')
             filename = event.get('filename')
             if not filename or status not in ('downloading', 'finished'):
@@ -188,7 +194,7 @@ class TransferDetailsPP(PostProcessor):
 
         def tracked_open(request):
             response = original_open(request)
-            if fragmented:
+            if fragmented or self.ceiling == 1:
                 return tracked_response(response)
             headers = response.headers
             length = headers.get("Content-Length", "")
@@ -220,7 +226,7 @@ class TransferDetailsPP(PostProcessor):
                 return tracked_response(response)
 
             template = Request(request) if isinstance(request, str) else request
-            workers = min(8, max(2, size // (1024 * 1024)))
+            workers = min(self.ceiling, max(2, size // (1024 * 1024)))
             pool = ThreadPoolExecutor(max_workers=workers)
             original_read, original_close = response.read, response.close
             # The first bytes come from the response already opened by yt-dlp.
@@ -230,15 +236,19 @@ class TransferDetailsPP(PostProcessor):
             cursor = start + prefix
             scheduled = cursor
             futures = deque()
-            chunk = max(256 * 1024, min(2 * 1024 * 1024, size // (workers * 3)))
-            # Keep one spare batch ready for workers that finish out of order.
-            # The queue is bounded to 32 MiB per active direct media response.
-            window = 2 * workers
+            chunk = max(256 * 1024, min(2 * 1024 * 1024, (16 << 20) // workers, size // (workers * 3)))
+            # Bound queued payload to 32 MiB and grow only after measured gains.
+            limit = min(4, workers)
+            sample_lock = threading.Lock()
+            sampled = time.monotonic()
+            delivered = baseline = hold = slow = 0
+            previous_limit = step = 0
             pending = bytearray()
             fallback = None
             closed = False
 
             def segment(bounds):
+                nonlocal delivered
                 first, last = bounds
                 req = template.copy()
                 req.headers.update({"Range": f"bytes={first}-{last}", "If-Range": validator,
@@ -254,13 +264,42 @@ class TransferDetailsPP(PostProcessor):
                         if not block:
                             raise OSError("Incomplete media range")
                         result.extend(block)
+                        with sample_lock:
+                            delivered += len(block)
                     return result
 
             def fill_queue():
-                nonlocal scheduled
-                while len(futures) < window and scheduled < start + size:
+                nonlocal scheduled, sampled, delivered, limit, baseline, hold, slow, previous_limit, step
+                now = time.monotonic()
+                if now - sampled >= .6:
+                    with sample_lock:
+                        rate = delivered / (now - sampled)
+                        delivered = 0
+                    sampled = now
+                    if previous_limit and rate < baseline * 1.05:
+                        step = (limit - previous_limit + 1) // 2
+                        limit = previous_limit
+                        hold, slow, baseline, previous_limit = 4, 0, 0, 0
+                    elif baseline and rate < baseline * .70:
+                        slow += 1
+                        if slow >= 2:
+                            limit = max(1, limit - 1)
+                            hold, slow, baseline = 2, 0, rate
+                    elif rate:
+                        if previous_limit:
+                            step = 0 if rate >= baseline * 1.25 else (limit - previous_limit + 1) // 2
+                        slow, baseline, previous_limit = 0, rate, 0
+                        if hold:
+                            hold -= 1
+                        elif limit < workers:
+                            previous_limit = limit
+                            limit = min(workers, limit + (step or limit))
+                active = sum(not f.done() for f in futures)
+                budget = limit - int(prefix_read < prefix)
+                while active < budget and len(futures) < 2 * workers and scheduled < start + size:
                     end = min(scheduled + chunk, start + size)
                     futures.append(pool.submit(segment, (scheduled, end - 1)))
+                    active += 1
                     scheduled = end
 
             def read(amount=None):

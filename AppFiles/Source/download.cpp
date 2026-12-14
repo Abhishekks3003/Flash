@@ -54,140 +54,105 @@ bool strong(const wstring& tag) {
     return tag.size() >= 2 && tag.front() == L'"' && tag.back() == L'"' &&
            tag.substr(1,tag.size()-2).find_first_of(L"\"\r\n") == wstring::npos;
 }
-// Blocks are committed in order, so the existing partial file always remains a
-// valid resumable prefix, including if the process exits unexpectedly.
-namespace {
-constexpr int maxLanes=8;
-int laneCount(long long remaining){return remaining>=16LL*1024*1024?maxLanes:4;}
-
-struct Range {
-    HINTERNET session=nullptr;
-    const wstring *url=nullptr,*tag=nullptr;
-    long long start=0,total=0;
-    std::vector<char> buffer;
-    std::atomic<DWORD> received{0};
-    std::atomic<int> stage{0}; // connecting, receiving, complete, failed
-    std::atomic<bool>* stop=nullptr;
-    const PaceCallback* pace=nullptr;
-};
-unsigned __stdcall fetchRange(void* arg){
-    auto& r=*static_cast<Range*>(arg);
-    try {
-        long long end=r.start+r.buffer.size()-1;
-        wstring bounds=decimal(r.start)+L"-"+decimal(end);
-        wstring headers=L"Accept-Encoding: identity\r\nRange: bytes="+bounds+L"\r\nIf-Range: "+*r.tag+L"\r\n";
-        Internet request{InternetOpenUrlW(r.session,r.url->c_str(),headers.c_str(),headers.size(),
-            INTERNET_FLAG_RELOAD|INTERNET_FLAG_NO_CACHE_WRITE|INTERNET_FLAG_NO_UI|INTERNET_FLAG_NO_COOKIES,0)};
-        DWORD code=0,size=sizeof(code);
-        check(request.h && HttpQueryInfoW(request.h,HTTP_QUERY_STATUS_CODE|HTTP_QUERY_FLAG_NUMBER,&code,&size,nullptr)
-            && code==206 && header(request.h,L"ETag")==*r.tag &&
-            header(request.h,L"Content-Range")==L"bytes "+bounds+L"/"+decimal(r.total),"Range unavailable.");
-        r.stage=1;
-        DWORD pos=0;
-        while(!*r.stop && pos<r.buffer.size()){
-            DWORD got=0;
-            check(InternetReadFile(request.h,r.buffer.data()+pos,std::min<DWORD>(65536,r.buffer.size()-pos),&got)&&got,"Range interrupted.");
-            pos+=got;r.received=pos;
-            if(*r.pace)(*r.pace)(got);
-        }
-        r.stage=pos==r.buffer.size()?2:3;
-    } catch(...){r.stage=3;}
-    return 0;
-}
-enum class WaveResult { complete, paused, fallback };
-WaveResult parallelDownload(const wstring& url,const wstring& tag,HANDLE output,long long& offset,
-                            long long total,ProgressCallback progress,ConnectionCallback connection,const PaceCallback& pace){
-    const long long remaining=total-offset;
-    const int lanes=laneCount(remaining);
-    long long assigned[maxLanes]={},done[maxLanes]={};
-    const long long blockSize=std::max(128LL*1024,std::min(2LL*1024*1024,remaining/(lanes*4)));
-    const auto cycle=blockSize*lanes;
-    Internet sessions[maxLanes]={};
-    Range ranges[maxLanes];
-    HANDLE threads[maxLanes]={};
-    std::atomic<bool> stop{false};
-    // Reserve before starting any worker so all buffers stay valid until joined.
-    for(int i=0;i<lanes;++i){
-        assigned[i]=remaining/cycle*blockSize+std::max(0LL,std::min(blockSize,remaining%cycle-i*blockSize));
-        sessions[i].h=InternetOpenW(L"DownloadManager/1",INTERNET_OPEN_TYPE_PRECONFIG,nullptr,nullptr,0);
-        if(!sessions[i].h)return WaveResult::fallback;
-        auto& r=ranges[i];
-        r.session=sessions[i].h;r.url=&url;r.tag=&tag;r.total=total;r.stop=&stop;r.pace=&pace;
-        r.buffer.reserve(blockSize);
+#include "range_engine.h"
+// A new signature may change. Keep the origin, full path and every other
+// query parameter (including item, language and rendition) in the identity.
+static wstring assetKey(const wstring& url){
+    auto query=url.find(L'?');
+    if(query==wstring::npos)return url;
+    wstring key=url.substr(0,query);
+    auto slash=key.find(L'/',key.find(L"://")+3);
+    if(slash==wstring::npos || slash+1==key.size())return url;
+    while(query!=wstring::npos){
+        auto next=url.find(L'&',query+1);
+        auto pair=url.substr(query+1,next-query-1);
+        auto name=pair.substr(0,pair.find(L'='));
+        if(!name.empty())CharLowerBuffW(&name[0],name.size());
+        bool temporary=name==L"expires" || name==L"expire" || name==L"exp" ||
+            name==L"signature" || name==L"sig" || name==L"token" || name==L"policy" ||
+            name==L"key-pair-id" || name==L"hdnea" || name==L"hdnts" ||
+            name==L"x-amz-signature" || name==L"x-amz-date" || name==L"x-amz-expires" ||
+            name==L"x-amz-credential" || name==L"x-amz-security-token" ||
+            name==L"x-goog-signature" || name==L"x-goog-date" || name==L"x-goog-expires" ||
+            name==L"oh" || name==L"oe";
+        if(!temporary)key+=L"&"+pair;
+        query=next;
     }
-    long long next=offset;
-    bool paused=false,failed=false;
-    auto launch=[&](int i){
-        auto& r=ranges[i];
-        r.start=next;r.stage=0;r.received=0;
-        r.buffer.resize(std::min(blockSize,total-next));
-        next+=r.buffer.size();
-        threads[i]=(HANDLE)_beginthreadex(nullptr,0,fetchRange,&r,0,nullptr);
-        if(!threads[i]){r.stage=3;failed=true;stop=true;}
-    };
-    auto join=[&](int i){
-        if(!threads[i])return;
-        WaitForSingleObject(threads[i],INFINITE);
-        CloseHandle(threads[i]);threads[i]=nullptr;
-    };
-    auto commit=[&](int i){
-        auto& r=ranges[i];
-        DWORD n=r.received,written=0;
-        if(r.start!=offset || !n)return false;
-        check(WriteFile(output,r.buffer.data(),n,&written,nullptr)&&written==n,"Disk write failed.");
-        offset+=n;done[i]+=n;
-        return n==r.buffer.size();
-    };
-    DWORD lastFlush=GetTickCount(),lastReport=lastFlush-100;
-    int head=0;
-    try{
-        for(int i=0;i<lanes && next<total && !failed;++i)launch(i);
-        // Refill each slot as soon as its ordered block is written. Other
-        // in-flight requests keep running during the disk write and flush.
-        while(offset<total && !stop){
-            DWORD now=GetTickCount();
-            if(now-lastReport>=75){
-                long long current=offset;
-                for(int i=0;i<lanes;++i){
-                    if(!threads[i])continue;
-                    int stage=ranges[i].stage;
-                    DWORD n=ranges[i].received;current+=n;
-                    if(connection)connection(i+1,done[i]+n,stage==0?L"Connecting":stage==1?L"Receiving":stage==2?L"Closed":L"Stopped",assigned[i]);
-                    if(stage==3){failed=true;stop=true;}
-                }
-                if(progress && !progress(current,total)){paused=true;stop=true;}
-                lastReport=now;
-                if(stop)break;
-            }
-            if(WaitForSingleObject(threads[head],75)==WAIT_TIMEOUT)continue;
-            if(ranges[head].stage!=2){failed=true;stop=true;break;}
-            join(head);
-            if(!commit(head)){failed=true;stop=true;break;}
-            if(next<total)launch(head);
-            head=(head+1)%lanes;
-            if(GetTickCount()-lastFlush>=5000){
-                check(FlushFileBuffers(output),"Cannot save partial download.");
-                lastFlush=GetTickCount();
-            }
-        }
-    }catch(...){
-        stop=true;
-        for(int i=0;i<lanes;++i)join(i);
-        throw;
-    }
-    for(int i=0;i<lanes;++i)join(i);
-    // Only a contiguous prefix is resumable. Discard blocks beyond a gap.
-    for(int k=0;k<lanes && offset<total;++k){
-        if(!commit((head+k)%lanes))break;
-    }
-    if(connection)for(int i=0;i<lanes;++i)
-        connection(i+1,done[i],done[i]==assigned[i]?L"Closed":paused?L"Paused":L"Stopped",assigned[i]);
-    if(paused){check(FlushFileBuffers(output),"Cannot save partial download.");return WaveResult::paused;}
-    if(failed && offset<total)return WaveResult::fallback;
-    return WaveResult::complete;
+    return key;
 }
+bool sameAsset(const wstring& saved,const wstring& candidate){
+    if(saved==candidate)return true;
+    if(saved.find(L"https://")!=0 && saved.find(L"http://")!=0)return false;
+    auto path=saved.substr(0,saved.find(L'?'));
+    if(path!=candidate.substr(0,candidate.find(L'?')))return false;
+    auto key=assetKey(saved);
+    // Don't equate two generic endpoints identified only by an opaque token.
+    auto leaf=path.substr(path.find_last_of(L'/')+1);
+    if(key==path && (leaf.empty() || !_wcsicmp(leaf.c_str(),L"download") ||
+        !_wcsicmp(leaf.c_str(),L"file") || !_wcsicmp(leaf.c_str(),L"download.php")))return false;
+    return key==assetKey(candidate);
 }
-DownloadResult run(wstring url, wstring dest, ProgressCallback progress, ConnectionCallback connection, PaceCallback pace) {
+// Static public pages often render a new signed href for the same asset.
+// Only inspect a bounded HTML response. Never execute scripts or download
+// an arbitrary first link from the referring page.
+wstring refreshFileLink(const wstring& page,const wstring& saved,const std::function<bool()>& stopped){
+    if(page.find(L"https://")!=0 || saved.find(L'?')==wstring::npos || stopped())return {};
+    Internet session{InternetOpenW(L"DownloadManager/0.1",INTERNET_OPEN_TYPE_PRECONFIG,nullptr,nullptr,0)};
+    if(!session.h)return {};
+    DWORD timeout=5000;
+    InternetSetOptionW(session.h,INTERNET_OPTION_CONNECT_TIMEOUT,&timeout,sizeof(timeout));
+    InternetSetOptionW(session.h,INTERNET_OPTION_RECEIVE_TIMEOUT,&timeout,sizeof(timeout));
+    Internet req{InternetOpenUrlW(session.h,page.c_str(),nullptr,0,INTERNET_FLAG_RELOAD|
+        INTERNET_FLAG_NO_CACHE_WRITE|INTERNET_FLAG_NO_UI|INTERNET_FLAG_NO_COOKIES|
+        INTERNET_FLAG_NO_AUTH|INTERNET_FLAG_NO_AUTO_REDIRECT,0)};
+    DWORD status=0,size=sizeof(status);
+    if(!req.h || !HttpQueryInfoW(req.h,HTTP_QUERY_STATUS_CODE|HTTP_QUERY_FLAG_NUMBER,&status,&size,nullptr)
+        || status!=200 || _wcsnicmp(header(req.h,L"Content-Type").c_str(),L"text/html",9))return {};
+    std::string html;
+    DWORD start=GetTickCount();
+    for(;;){
+        char buffer[16384];DWORD n=0;
+        if(stopped() || GetTickCount()-start>8000 || html.size()>2*1024*1024 ||
+           !InternetReadFile(req.h,buffer,sizeof(buffer),&n))return {};
+        if(!n)break;
+        html.append(buffer,n);
+    }
+    wstring match;
+    for(size_t pos=0;(pos=html.find('=',pos))!=std::string::npos;){
+        size_t end=pos++;
+        while(end && isspace((unsigned char)html[end-1]))--end;
+        if(!((end>=4 && !_strnicmp(html.data()+end-4,"href",4)) ||
+             (end>=3 && !_strnicmp(html.data()+end-3,"src",3))))continue;
+        while(pos<html.size() && isspace((unsigned char)html[pos]))++pos;
+        if(pos>=html.size() || (html[pos]!='"' && html[pos]!='\''))continue;
+        auto quote=html[pos++];
+        end=html.find(quote,pos);
+        if(end==std::string::npos || end-pos>12000)continue;
+        std::string raw=html.substr(pos,end-pos);pos=end+1;
+        if(raw.empty() || raw.find_first_of("\r\n\\")!=std::string::npos || raw.find('\0')!=std::string::npos)continue;
+        for(size_t at=0;(at=raw.find("&amp;",at))!=std::string::npos;++at)raw.replace(at,5,"&");
+        wchar_t relative[12001]={},absolute[12001]={};DWORD count=12001;
+        if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,raw.data(),raw.size(),relative,12000) ||
+           !InternetCombineUrlW(page.c_str(),relative,absolute,&count,ICU_NO_ENCODE))continue;
+        wstring link=absolute;
+        if(link==saved || !sameAsset(saved,link))continue;
+        if(!match.empty() && match!=link)return {};
+        match=link;
+    }
+    return match;
+}
+static const char* unavailable(DWORD status){
+    switch(status){
+    case 400:return "The server rejected this link (400).";
+    case 401:return "Sign-in required (401). Reopen the source in your browser.";
+    case 403:return "Access denied (403). The link may have expired.";
+    case 404:return "Source not found (404). Check the original page.";
+    case 410:return "This link is no longer available (410).";
+    default:return nullptr;
+    }
+}
+static DownloadResult attemptTransfer(wstring url, wstring dest, ProgressCallback progress, ConnectionCallback connection,
+                   PaceCallback pace,bool redownload,const wstring& redirect,std::function<void(int)> resumeCapability,bool recovering) {
     check(url.find(L"https://") == 0 || url.find(L"http://") == 0, "Use an HTTP or HTTPS URL.");
     check(url.find_first_of(L"\r\n") == wstring::npos, "Invalid URL.");
     wstring part = dest + L".part", meta = part + L".state";
@@ -227,14 +192,43 @@ DownloadResult run(wstring url, wstring dest, ProgressCallback progress, Connect
     bool resume = offset > 0 && strong(tag);
     Internet session{InternetOpenW(L"DownloadManager/0.1", INTERNET_OPEN_TYPE_PRECONFIG,nullptr,nullptr,0)};
     check(session.h, "Cannot initialize Windows networking.");
+    engine::configure(session.h);
     wstring headers = L"Accept-Encoding: identity\r\n";
     if (resume) headers += L"Range: bytes="+decimal(offset)+L"-\r\nIf-Range: "+tag+L"\r\n";
-    Internet req{InternetOpenUrlW(session.h,url.c_str(),headers.c_str(),headers.size(),
-        INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI |
-        INTERNET_FLAG_NO_COOKIES,0)};
-    check(req.h, "Connection failed. Try again to resume.");
-    DWORD status=0, size=sizeof(status);
-    check(HttpQueryInfoW(req.h, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,&status,&size,nullptr), "Missing HTTP status.");
+    Internet req{nullptr};
+    DWORD status=0,size=sizeof(status);
+    const wstring original=url;
+    for(int attempt=0;;++attempt){
+        req.h=InternetOpenUrlW(session.h,url.c_str(),headers.c_str(),headers.size(),
+            INTERNET_FLAG_RELOAD|INTERNET_FLAG_NO_CACHE_WRITE|INTERNET_FLAG_NO_UI|INTERNET_FLAG_NO_COOKIES,0);
+        if(!req.h)throw TransientTransfer("Connection failed. Try again to resume.");
+        size=sizeof(status);
+        if(!HttpQueryInfoW(req.h,HTTP_QUERY_STATUS_CODE|HTTP_QUERY_FLAG_NUMBER,&status,&size,nullptr))
+            throw TransientTransfer("Missing HTTP status.");
+        if(status==408 || status==500 || status==502 || status==503 || status==504)
+            throw TransientTransfer("Server temporarily unavailable.");
+        const char* failure=unavailable(status);
+        if(redownload && (status==200 || status==206)){
+            wstring type=header(req.h,L"Content-Type");
+            auto dot=dest.find_last_of(L'.');
+            wstring ext=dot==wstring::npos?L"":dest.substr(dot);
+            if(!_wcsnicmp(type.c_str(),L"text/html",9) && _wcsicmp(ext.c_str(),L".html") && _wcsicmp(ext.c_str(),L".htm"))
+                failure="The server returned a web page instead of the file.";
+            if(attempt && !failure){
+                wchar_t finalUrl[12001]={};DWORD length=sizeof(finalUrl);
+                if(!InternetQueryOptionW(req.h,INTERNET_OPTION_URL,finalUrl,&length) ||
+                   !sameAsset(original,finalUrl))
+                    throw SourceUnavailable("The refreshed link does not match the original file.");
+            }
+        }
+        if(!failure)break;
+        // Only replay the browser's original GET before writing any data.
+        if(!redownload || attempt || offset || redirect.empty() || redirect==url ||
+           redirect.find(L"https://")!=0 || redirect.find_first_of(L"\r\n")!=wstring::npos)
+            throw SourceUnavailable(failure);
+        if(progress && !progress(0,-1))return DownloadResult::paused;
+        InternetCloseHandle(req.h);req.h=nullptr;url=redirect;
+    }
     wstring newTag = header(req.h,L"ETag");
     long long total = -1;
     wstring len = header(req.h,L"Content-Length");
@@ -248,6 +242,8 @@ DownloadResult run(wstring url, wstring dest, ProgressCallback progress, Connect
               (len.empty() || number(len)==total-offset), "Incomplete response range.");
         std::cout << "Resuming at byte " << offset << std::endl;
     } else if (status == 200) {
+        if(recovering && resume && newTag!=tag)
+            throw SourceUnavailable("The file changed during recovery. Partial data was kept.");
         if (!len.empty()) total = number(len);
         offset = 0;
         check(SetEndOfFile(data.h) && FlushFileBuffers(data.h),"Cannot reset partial file.");
@@ -265,11 +261,13 @@ DownloadResult run(wstring url, wstring dest, ProgressCallback progress, Connect
     LARGE_INTEGER pos; pos.QuadPart=offset;
     check(SetFilePointerEx(data.h,pos,nullptr,FILE_BEGIN),"Cannot seek partial file.");
     int connectionId=1;
-    if(status!=416 && total-offset>=2*1024*1024 && strong(newTag) &&
-       _wcsicmp(header(req.h,L"Accept-Ranges").c_str(),L"none")!=0){
+    const auto ranges=header(req.h,L"Accept-Ranges");
+    const bool canRange=strong(newTag) && _wcsicmp(ranges.c_str(),L"none")!=0;
+    if(resumeCapability)resumeCapability(!canRange?0:status==206 || !_wcsicmp(ranges.c_str(),L"bytes")?1:-1);
+    if(status!=416 && total-offset>=2*1024*1024 && canRange && engine::ceiling()>1){
         // Commit available data before paying the cost of new range requests.
         char prefixBuffer[8192];DWORD got=0,written=0;
-        check(InternetReadFile(req.h,prefixBuffer,sizeof(prefixBuffer),&got)&&got,"Initial response interrupted.");
+        if(!InternetReadFile(req.h,prefixBuffer,sizeof(prefixBuffer),&got)||!got)throw TransientTransfer("Initial response interrupted.");
         check(WriteFile(data.h,prefixBuffer,got,&written,nullptr)&&written==got,"Disk write failed.");
         offset+=got;
         if(progress && !progress(offset,total)){
@@ -286,14 +284,15 @@ DownloadResult run(wstring url, wstring dest, ProgressCallback progress, Connect
             req.h=InternetOpenUrlW(session.h,url.c_str(),retry.c_str(),retry.size(),
                 INTERNET_FLAG_RELOAD|INTERNET_FLAG_NO_CACHE_WRITE|INTERNET_FLAG_NO_UI|INTERNET_FLAG_NO_COOKIES,0);
             size=sizeof(status);
-            check(req.h && HttpQueryInfoW(req.h,HTTP_QUERY_STATUS_CODE|HTTP_QUERY_FLAG_NUMBER,&status,&size,nullptr)
-                && header(req.h,L"ETag")==newTag,"Source changed or connection interrupted. Retry to continue.");
+            if(!req.h || !HttpQueryInfoW(req.h,HTTP_QUERY_STATUS_CODE|HTTP_QUERY_FLAG_NUMBER,&status,&size,nullptr) ||
+               status==408 || status>=500)throw TransientTransfer("Fallback interrupted.");
+            check(header(req.h,L"ETag")==newTag,"Source changed. Retry to continue.");
             check(status==200 || (status==206 && header(req.h,L"Content-Range")==L"bytes "+decimal(offset)+L"-"+decimal(total-1)+L"/"+decimal(total)),
                 "Fallback response does not match the file.");
             char discard[65536];
             for(long long skip=status==200?offset:0;skip>0;){
                 DWORD got=0;
-                check(InternetReadFile(req.h,discard,std::min<long long>(sizeof(discard),skip),&got)&&got,"Fallback interrupted. Resume to continue.");
+                if(!InternetReadFile(req.h,discard,std::min<long long>(sizeof(discard),skip),&got)||!got)throw TransientTransfer("Fallback interrupted.");
                 skip-=got;
             }
         }
@@ -302,15 +301,15 @@ DownloadResult run(wstring url, wstring dest, ProgressCallback progress, Connect
     const long long startOffset=offset;
     DWORD lastConnectionUpdate=GetTickCount();
     DWORD lastFlush=lastConnectionUpdate;
-    if(connection && status!=416)connection(connectionId,0,L"Receiving",total-offset);
+    if(connection && status!=416)connection(connectionId,0,L"Receiving",total-offset,{offset,startOffset,0});
     while (status != 416) {
         if (progress && !progress(offset, total)) {
             check(FlushFileBuffers(data.h), "Cannot save partial download.");
-            if(connection)connection(connectionId,offset-startOffset,L"Paused",total-startOffset);
+            if(connection)connection(connectionId,offset-startOffset,L"Paused",total-startOffset,{offset,startOffset,offset-startOffset});
             return DownloadResult::paused;
         }
         DWORD got=0, written=0;
-        check(InternetReadFile(req.h,buffer,sizeof(buffer),&got),"Transfer interrupted. Try again to resume.");
+        if(!InternetReadFile(req.h,buffer,sizeof(buffer),&got))throw TransientTransfer("Transfer interrupted. Try again to resume.");
         if (!got) break;
         if(pace)pace(got);
         check(total < 0 || got <= total-offset,"Server exceeded declared size.");
@@ -322,12 +321,12 @@ DownloadResult run(wstring url, wstring dest, ProgressCallback progress, Connect
         }
         DWORD now=GetTickCount();
         if(connection && now-lastConnectionUpdate>=200){
-            connection(connectionId,offset-startOffset,L"Receiving",total-startOffset);
+            connection(connectionId,offset-startOffset,L"Receiving",total-startOffset,{offset,startOffset,offset-startOffset});
             lastConnectionUpdate=now;
         }
     }
-    if(connection && status!=416)connection(connectionId,offset-startOffset,L"Closed",total-startOffset);
-    check(total < 0 || total == offset,"Incomplete download. Try again to resume.");
+    if(connection && status!=416)connection(connectionId,offset-startOffset,L"Closed",total-startOffset,{offset,startOffset,offset-startOffset});
+    if(total>=0 && total!=offset)throw TransientTransfer("Incomplete download. Try again to resume.");
     check(FlushFileBuffers(data.h),"Cannot flush output.");
     if(progress && !progress(offset,total))return DownloadResult::paused;
     data.close();
@@ -336,6 +335,24 @@ DownloadResult run(wstring url, wstring dest, ProgressCallback progress, Connect
     DeleteFileW(meta.c_str());
     std::cout << "Downloaded " << offset << " bytes.\n";
     return DownloadResult::complete;
+}
+DownloadResult run(wstring url,wstring dest,ProgressCallback progress,ConnectionCallback connection,
+                   PaceCallback pace,bool redownload,const wstring& redirect,std::function<void(int)> capability){
+    long long current=0,size=-1;
+    auto notify=[&](long long n,long long total){
+        current=n;size=total;return !progress || progress(n,total);
+    };
+    for(int retry=0;;++retry){
+        try{return attemptTransfer(url,dest,notify,connection,pace,redownload,redirect,capability,retry!=0);}
+        catch(const TransientTransfer&){
+            if(retry>=5)throw;
+            if(connection)connection(1,current,L"Reconnecting",size,{});
+            for(int i=0;i<(10<<retry);++i){
+                if(!notify(current,size))return DownloadResult::paused;
+                Sleep(100);
+            }
+        }
+    }
 }
 #ifndef DOWNLOAD_GUI
 int main() {
