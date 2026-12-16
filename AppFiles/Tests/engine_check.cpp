@@ -102,7 +102,7 @@ int main(){
             return 0;
         }
         if(mode==L"mux" && n==5)return adaptive::fragments::combine(args[2],args[3],args[4],[]{return false;})?0:3;
-        if(n!=4)return 2;
+        if(n!=4 && !(mode==L"media" && n==5 && wstring(args[4])==L"1080"))return 2;
         if(mode==L"history"){
             history=args[2];
             if(!absentOnDisk(history) || !absentOnDisk(settingsPath()) || !absentOnDisk(history+L".tmp"))return 11;
@@ -180,6 +180,7 @@ int main(){
         }
         if(mode==L"media"){
             Job j;j.url=args[2];j.path=args[3];j.stream=true;
+            if(n==5)j.resolution=MAKELONG(1920,1080);
             DownloadResult outcome;
             return adaptive::download(j,outcome) && outcome==DownloadResult::complete?0:5;
         }

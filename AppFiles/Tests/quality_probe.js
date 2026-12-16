@@ -52,6 +52,54 @@ record({...items[3],url:items[3].url+'&range=0-999'});
 assert.deepEqual(matched(),[5]);
 console.log('PASS audio + video response matching, fragment and other document exclusions');
 
+async function playlistCheck(){
+  const origin='https://www.hotstar.com';
+  const location=new URL(origin+'/in/sports/highlights/watch?session=ignored');
+  const player=new EventTarget();
+  player.currentSrc='blob:'+origin+'/playing';
+  player.querySelectorAll=()=>[];
+  player.getAttribute=()=>null;
+  const idle={currentSrc:'blob:preview',paused:true,isConnected:true};
+  const frame={...sender,url:origin+'/in/home',documentId:'sports'};
+  const cdn='https://media.example/sports/clip/';
+  const master=cdn+'master.m3u8?start=10';
+  const request=msg=>new Promise(resolve=>receive(msg,frame,resolve));
+  const scope={URL,location,CustomEvent,overlays:new Map([[idle,{}]]),isPhoto:()=>false,
+    isHotstar:true,isYoutube:false,isInstagram:false,youtubeUrl:()=>'',document:{querySelectorAll:()=>[player,idle]},
+    performance:{now:()=>20000,timeOrigin:Date.now()-20000,getEntriesByName:()=>[]},
+    chrome:{runtime:{sendMessage:request}}};
+  const api=vm.runInNewContext(script.slice(script.indexOf('const protectedVideos='),script.indexOf('// Read only full MP4'))+
+    '\n({rememberResource,genericRequest,observedSource,source,mediaStarted,protectedVideos})',scope);
+  const get=()=>api.observedSource(player,player.currentSrc,api.genericRequest(player,player.currentSrc));
+  api.mediaStarted.set(player,15000);
+  assert.equal((await get()).url,'');
+  record({url:master,mimeType:'application/octet-stream'},frame.documentId);
+  record({url:cdn+'audio.m3u8',mimeType:'application/vnd.apple.mpegurl'},frame.documentId);
+  record({url:cdn+'ads/master.m3u8',mimeType:'application/vnd.apple.mpegurl'},frame.documentId);
+  api.rememberResource({name:cdn+'1080/001.ts',startTime:15100});
+  assert.equal((await get()).url,'');
+  api.rememberResource({name:cdn+'1080/002.ts',startTime:17000});
+  const match=await get();
+  assert.equal(match.url,master);
+  let payload;
+  chrome.runtime.connectNative=()=>{
+    let respond;
+    return {onDisconnect:noop,onMessage:{addListener:f=>respond=f},disconnect(){},
+      postMessage({hex}){payload=Buffer.from(hex,'hex').toString();respond({ok:true});}};
+  };
+  await request({...match,size:'1920x1080',title:'Highlights'});
+  assert.equal(payload,'PICK\n1920x1080\nMEDIA\n'+master+'\n'+origin+'/\nTITLE=Highlights\nPAGE='+origin+location.pathname);
+  api.rememberResource({name:master,startTime:500});
+  api.rememberResource({name:cdn+'1080/variant.m3u8',startTime:16000});
+  assert.equal((await get()).url,master);
+  idle.paused=false;
+  assert.equal((await get()).url,'');
+  idle.paused=true;
+  api.protectedVideos.add(player);
+  assert.equal(api.source(player),'');
+  console.log('PASS active TS playlist, 1080p bridge handoff, watch route, idle preview and protected video');
+}
+
 // Drive the actual menu code with synthetic player metadata, then check the
 // message to the desktop. A fresh desktop probe must not block this path.
 async function menuCheck(){
@@ -81,4 +129,4 @@ async function menuCheck(){
   assert.equal(packet,'PICK\n0x720\n'+url+'\nLEVELS='+[...levels].reverse().join(',')+'\nTITLE=Clip');
   console.log('PASS menu fixture: 8 synchronous rows, 0 desktop lookups, 720p + list sent, ms',elapsed.toFixed(2));
 }
-menuCheck().catch(e=>{console.error(e);process.exitCode=1;});
+menuCheck().then(playlistCheck).catch(e=>{console.error(e);process.exitCode=1;});

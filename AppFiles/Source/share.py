@@ -5,7 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
-import tempfile
+import uuid
 import zipfile
 
 SOURCE = Path(__file__).resolve().parent
@@ -77,9 +77,11 @@ def sha(stream):
 if __name__ == "__main__":
     files = payload()
     OUTPUT.parent.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=OUTPUT.parent) as folder:
-        temp = Path(folder) / OUTPUT.name
-        with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as z:
+    # Create the archive directly in Releases so it inherits the folder's
+    # Windows permissions when a different account publishes the build.
+    temp = OUTPUT.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        with zipfile.ZipFile(temp, "x", zipfile.ZIP_DEFLATED, compresslevel=5) as z:
             for name, file in files.items():
                 z.write(file, "Flash/" + name)
         with zipfile.ZipFile(temp) as z:
@@ -92,3 +94,5 @@ if __name__ == "__main__":
         temp.replace(OUTPUT)
         OUTPUT.with_suffix(".zip.sha256").write_text(f"{digest}  {OUTPUT.name}\n", encoding="ascii")
         print(f"Verified {len(files)} files, {OUTPUT.stat().st_size} bytes, SHA256 {digest}")
+    finally:
+        temp.unlink(missing_ok=True)

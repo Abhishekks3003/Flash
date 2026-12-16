@@ -1,4 +1,5 @@
 const isInstagram = /^(www\.|m\.)?instagram\.com$/.test(location.hostname);
+const isHotstar = /(^|\.)hotstar\.com$/i.test(location.hostname);
 const isYoutube = /^(www\.|m\.)?youtube(?:-nocookie)?\.com$/.test(location.hostname);
 const isPhoto = media => media instanceof HTMLImageElement;
 
@@ -324,18 +325,34 @@ const mediaStarted=new WeakMap();
 // The browser timing buffer can fill before the user opens the menu.
 // Retain only playlist locations in this frame, never segment URLs.
 const playlistHistory=new Map();
+// Keep only the directory and timing of recent transport segments. A single
+// .ts file is a fragment, never a substitute for the whole video.
+const segmentFolders=new Map();
+function rememberResource(r){
+  if(!webLink(r.name))return;
+  if(/^[^?#]+\.ts(?:[?#]|$)/i.test(r.name) || /^video\/mp2t/i.test(r.contentType)){
+    const dir=new URL('.',r.name);
+    if(dir.pathname==='/' || dir.username || dir.password)return;
+    const previous=segmentFolders.get(dir.href);
+    if(previous && previous.last>=r.startTime)return;
+    segmentFolders.delete(dir.href);
+    segmentFolders.set(dir.href,{last:r.startTime,previous:previous?.last});
+    if(segmentFolders.size>32)segmentFolders.delete(segmentFolders.keys().next().value);
+    return;
+  }
+  if(!playlistPattern.test(r.name) && !manifestTypes.test(r.contentType))return;
+  const entry=playlistHistory.get(r.name);
+  playlistHistory.delete(r.name);
+  playlistHistory.set(r.name,{first:entry?.first ?? r.startTime,last:r.startTime});
+  if(playlistHistory.size>48)playlistHistory.delete(playlistHistory.keys().next().value);
+}
 let listeningForPlaylists=false;
 function watchPlaylists(){
   if(listeningForPlaylists || isInstagram || isYoutube || typeof PerformanceObserver!=='function')return;
   listeningForPlaylists=true;
   const observer=new PerformanceObserver(list=>{
     if(document.hidden)return;
-    for(const r of list.getEntries()){
-      if(!webLink(r.name) || (!playlistPattern.test(r.name) && !manifestTypes.test(r.contentType)))continue;
-      const entry=playlistHistory.get(r.name);
-      playlistHistory.set(r.name,{first:entry?.first ?? r.startTime,last:r.startTime});
-      if(playlistHistory.size>48)playlistHistory.delete(playlistHistory.keys().next().value);
-    }
+    for(const r of list.getEntries())rememberResource(r);
   });
   observer.observe({type:'resource',buffered:true});
 }
@@ -423,45 +440,80 @@ function genericSource(video){
   if(webLink(current) || current?.startsWith('blob:'))return current;
   return Array.from(video.querySelectorAll('source[src]')).find(s=>webLink(s.src))?.src || '';
 }
+function otherPlayer(video,playingOnly=false){
+  const competing=other=>other!==video && other.currentSrc && (!playingOnly || (!other.paused && !other.ended));
+  for(const [other] of overlays){
+    if(other.isConnected && !isPhoto(other) && competing(other))return true;
+  }
+  return Array.from(document.querySelectorAll('video,audio')).some(competing);
+}
+function playlistRank(url){
+  const path=new URL(url).pathname;
+  if(/(?:^|[/_.-])(?:ads?|advert|preroll|audio|subtitles?|captions?|text|iframe|trickplay)(?:[/_.-]|$)/i.test(path))return 3;
+  if(/(?:master|multivariant|manifest)(?:[._-][^/]*)?\.m3u8$|\.mpd$/i.test(path))return 0;
+  return /(?:\d{3,4}p|variant|chunklist)/i.test(path)?2:1;
+}
+function activePlaylist(video,urls){
+  if(otherPlayer(video,true))return '';
+  const since=Math.max(mediaStarted.get(video) ?? 0,performance.now()-90000);
+  const folders=[...segmentFolders].filter(([,r])=>r.previous>=since);
+  if(!folders.length)return '';
+  const candidates=[];
+  for(const url of new Set(urls)){
+    if(!webLink(url) || playlistRank(url)===3 || !/\.m3u8$/i.test(new URL(url).pathname))continue;
+    const dir=new URL('.',url);
+    if(dir.pathname==='/' || !folders.some(([path])=>path.startsWith(dir.href)))continue;
+    candidates.push({url,dir:dir.href,rank:playlistRank(url)});
+  }
+  const masters=candidates.filter(c=>c.rank===0);
+  if(masters.length===1 && candidates.every(c=>c.dir.startsWith(masters[0].dir)))return masters[0].url;
+  // Some services call the top-level playlist index.m3u8. Accept only a
+  // unique parent of the observed variant directories.
+  const parents=candidates.filter(c=>c.rank===1 && candidates.every(other=>
+    other===c || (other.dir!==c.dir && other.dir.startsWith(c.dir))));
+  if(parents.length===1 && !masters.length)return parents[0].url;
+  return candidates.length===1?candidates[0].url:'';
+}
 function streamTargets(video,key,sizes){
   if(webLink(key))return [key];
   const declared=Array.from(video.querySelectorAll('source[src]'));
   const sources=playerSources(video,sizes);
   for(const s of declared)if(webLink(s.src) && (playlistPattern.test(s.src) || manifestTypes.test(s.type)))sources.push(s.src);
-  const unique=[...new Set(sources)];
-  // Do not attribute another player or ad's playlist to this video.
-  for(const [other] of overlays){
-    if(other!==video && other.isConnected && !isPhoto(other) && other.currentSrc)return unique;
-  }
+  const unique=[...new Set(sources.filter(url=>!isHotstar || url!==location.href))];
+  if(unique.length)return unique;
   const since=(mediaStarted.get(video) ?? 0)-12000;
   const urls=[...playlistHistory].filter(([,r])=>r.last>=since)
     .sort((a,b)=>a[1].first-b[1].first).map(([url])=>url);
+  // The master may have been prefetched well before loadstart. Only use
+  // that older history if current segments corroborate its directory.
+  const matched=activePlaylist(video,playlistHistory.keys());
+  if(matched)return [matched];
+  if(otherPlayer(video))return [];
   // Master playlists commonly coexist with variants and separate audio.
-  const rank=url=>{
-    const path=new URL(url).pathname;
-    if(/(?:^|[/_.-])(?:audio|subtitles?|captions?|text)(?:[/_.-]|$)/i.test(path))return 3;
-    if(/(?:master|multivariant|manifest)\.m3u8$|\.mpd$/i.test(path))return 0;
-    return /(?:\d{3,4}p|variant|chunklist)/i.test(path)?2:1;
-  };
-  for(const url of urls.sort((a,b)=>rank(a)-rank(b))){
-    if(rank(url)!==3 && !unique.includes(url))unique.push(url);
+  for(const url of urls.sort((a,b)=>playlistRank(a)-playlistRank(b))){
+    if(playlistRank(url)!==3 && !unique.includes(url))unique.push(url);
   }
-  if(!unique.length && webLink(location.href))unique.push(location.href);
+  if(!unique.length && !isHotstar && webLink(location.href))unique.push(location.href);
   return unique;
 }
 async function observedSource(video,key,generic){
   if(!generic || isYoutube || isInstagram || !key.startsWith('blob:') ||
      video.mediaKeys || protectedVideos.has(video) || video.srcObject)return generic;
-  for(const other of document.querySelectorAll('video,audio')){
-    if(other!==video && other.currentSrc)return generic;
-  }
-  const since=performance.timeOrigin+(mediaStarted.get(video) ?? 0)-5000;
+  if(otherPlayer(video,true))return generic;
+  const since=performance.timeOrigin+(mediaStarted.get(video) ?? 0)-12000;
   let rows;
   try{rows=await chrome.runtime.sendMessage({action:'flash-media',since});}catch{return generic;}
   if(!Array.isArray(rows) || !rows.length)return generic;
-  const playlists=rows.filter(r=>r.manifest && playlistPattern.test(r.url));
+  const playlists=rows.filter(r=>r.manifest && webLink(r.url) && playlistRank(r.url)!==3);
+  if(!generic.url || generic.url===location.href || playlistHistory.has(generic.url)){
+    const links=playlists.map(r=>r.url);
+    if(playlistHistory.has(generic.url))links.push(generic.url);
+    const matched=activePlaylist(video,links);
+    if(matched)return {...generic,kind:'stream',url:matched};
+  }
+  if(otherPlayer(video))return generic;
   if(playlists.length){
-    const masters=playlists.filter(r=>/(master|multivariant|manifest)\.m3u8$|\.mpd$/i.test(new URL(r.url).pathname));
+    const masters=playlists.filter(r=>playlistRank(r.url)===0);
     const candidates=masters.length?masters:playlists;
     if(candidates.length===1 && (generic.url===location.href || !generic.url ||
        generic.alternatives?.includes(candidates[0].url)))return {...generic,kind:'stream',
@@ -481,7 +533,9 @@ function genericRequest(video,key,sizes){
     performance.getEntriesByName(url,'resource').at(-1)?.contentType || '';
   const stream=!webLink(key) || playlistPattern.test(url) || manifestTypes.test(type);
   if(stream && webLink(key) && sizes)playerSources(video,sizes);
-  return {url,kind:stream?'stream':'direct',type,alternatives:alternatives.slice(0,6)};
+  const request={url,kind:stream?'stream':'direct',type,alternatives:alternatives.slice(0,6)};
+  if(stream && isHotstar)request.watchPage=location.origin+location.pathname;
+  return request;
 }
 
 function source(video) {
@@ -1029,7 +1083,11 @@ function attach(video) {
     if(generic?.kind==='stream'){
       auto.firstChild.textContent='Auto';
       auto.querySelector('small').textContent='Best available';
-      if(!generic.url){status.textContent='Cannot identify this player’s stream';return;}
+      if(!generic.url){
+        status.textContent='No playlist found. Play the video for a few seconds and reopen this menu.';
+        auto.remove();
+        return;
+      }
       const formats=new Map([...playerSizes].map(size=>[size,null]));
       const lookup=streamOptions(url,generic,formats,revision,status,auto);
       for(const [i,link] of (generic?.alternatives || []).entries()){
@@ -1181,7 +1239,20 @@ function attach(video) {
       }
       const page = isInstagram && !story && (isPhoto(video) || /\.mp4(?:[?#]|$)/i.test(target))
         ? instagramLink(video, true) : '';
-      const generic=state.request || genericRequest(video,url);
+      let generic=state.request || genericRequest(video,url);
+      // Auto can be clicked before the menu lookup finishes, or before a
+      // playlist arrives. Recheck the active player before handing off.
+      if(generic && url.startsWith('blob:') &&
+         (!state.request || !generic.url || generic.url===location.href)){
+        generic=await observedSource(video,url,genericRequest(video,url));
+        if(revision!==state.revision)return;
+        if(source(video)!==url || !generic?.url){
+          button.disabled=false;
+          label.textContent=caption;
+          notice('Play the video and reopen the menu to refresh its source.');
+          return;
+        }
+      }
       let timeout,result;
       try {
         result = generic && !generic.url ? {error:'Stream unavailable'} :

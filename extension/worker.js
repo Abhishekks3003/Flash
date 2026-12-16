@@ -16,10 +16,12 @@ chrome.webRequest?.onHeadersReceived.addListener(d=>{
      d.url.length>10000 || /["\\\r\n]/.test(d.url))return;
   const header=name=>d.responseHeaders?.find(h=>h.name.toLowerCase()===name)?.value || '';
   const type=header('content-type').split(';')[0].trim().toLowerCase();
-  const manifest=/mpegurl|dash\+xml/.test(type);
+  // Some CDNs return a playlist as binary data or plain text.
+  const manifest=/mpegurl|dash\+xml/.test(type) ||
+    (/^(?:application\/octet-stream|text\/plain|)$/.test(type) && /\.(m3u8|mpd)$/i.test(d.url.split(/[?#]/,1)[0]));
   if(!manifest && !/^(video\/(mp4|webm)|audio\/mp4)$/.test(type))return;
   const u=new URL(d.url);
-  if(u.username || u.password || /[?&](range|bytestart|byteend|sq|start|end)=/i.test(u.search))return;
+  if(u.username || u.password || (!manifest && /[?&](range|bytestart|byteend|sq|start|end)=/i.test(u.search)))return;
   const youtube=u.protocol==='https:' && u.hostname.endsWith('.googlevideo.com') && u.pathname==='/videoplayback';
   const length=Number(d.statusCode===206?header('content-range').match(/^bytes \d+-\d+\/(\d+)$/i)?.[1]:header('content-length'));
   if(!manifest && (!Number.isSafeInteger(length) || length<=0))return;
@@ -205,7 +207,17 @@ function handleDownload(message, sender, reply) {
       const name=fileName(title || (usefulStem(stem)?stem:'Video - '+frameHost),'.'+ext);
       payload='FILE\n'+name+'\n'+url.href+'\nOVERLAY';
     }
-    const page=message.list?'':sourcePage(frame,message,instagramPage);
+    // A single-page player can move from its landing page to a watch route
+    // without replacing the original document. Only accept same-origin paths.
+    let currentFrame=frame;
+    if(stream && !instagramPage && message.watchPage){
+      try{
+        const current=new URL(message.watchPage);
+        if(current.origin===new URL(frame).origin && !current.username && !current.password)
+          currentFrame=current.origin+current.pathname;
+      }catch{}
+    }
+    const page=message.list?'':sourcePage(currentFrame,message,instagramPage);
     const data=namedRequest(payload,stream?title:'',page===url.href?'':page);
     if(data.length>12000)return reply({error:'Video link too long'});
     requestDesktop(data).then(response=>reply(response?.ok===false && !response.error?

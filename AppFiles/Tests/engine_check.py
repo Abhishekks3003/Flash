@@ -38,6 +38,13 @@ class Local(BaseHTTPRequestHandler):
                 for start,length in pieces)+'#EXT-X-ENDLIST\n').encode()
         elif url=='/video.m3u8':
             data=b'#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:2,\n/v.mp4\n#EXT-X-ENDLIST\n'
+        elif url=='/sports/master.m3u8?start=10':
+            data=(b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=1280x720\nsmall.m3u8\n'
+                  b'#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1920x1080\nfull.m3u8\n')
+        elif url=='/sports/full.m3u8':
+            data=Path('full.m3u8').read_bytes()
+        elif re.fullmatch(r'/sports/full[0-9]+\.ts',url):
+            data=Path(url.split('/')[-1]).read_bytes()
         elif url=='/test.mpd':
             data=b'<MPD type="static" mediaPresentationDuration="PT2S"><Period><AdaptationSet contentType="video"><Representation bandwidth="100000" width="160" height="90"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet><AdaptationSet contentType="audio"><Representation bandwidth="96000"><BaseURL>a.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>'
         elif url in ('/v.mp4','/a.mp4'):
@@ -120,6 +127,16 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(('127.0.0.1',0
             run(driver,'media',base+name,name+'.mp4')
             verify(name+'.mp4',tracks)
             print('PASS',name,flush=True)
+        run('ffmpeg','-v','error','-f','lavfi','-i','color=size=1920x1080:rate=10',
+            '-t','2','-c:v','libx264','-preset','ultrafast','-g','10','-hls_time','1',
+            '-hls_playlist_type','vod','full.m3u8')
+        run(driver,'media',base+'sports/master.m3u8?start=10','sports.mp4','1080')
+        stream=probe('sports.mp4')[0]
+        assert (stream['width'],stream['height'])==(1920,1080)
+        assert abs(float(stream['duration'])-2)<0.01
+        assert {u for u,_,_ in seen if u.endswith('.ts')}=={'/sports/full0.ts','/sports/full1.ts'}
+        run('ffmpeg','-v','error','-xerror','-i','sports.mp4','-f','null','-')
+        print('PASS HLS master -> 1080p -> two TS segments -> decoded MP4',flush=True)
         length=Path('v.mp4').stat().st_size
         pieces=[(length*i//8,length*(i+1)//8-length*i//8) for i in range(8)]
         run(driver,'media-pause',base+'pause.m3u8','resume.mp4')

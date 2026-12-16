@@ -6,12 +6,12 @@
   Download files and videos on Windows. Pause a transfer, pick up where you left off, or schedule a whole batch for tonight.
 </p>
 
-<h2 align="center"><a href="https://github.com/Abhishekks3003/Flash/releases/download/build-3/Flash-Windows-x64.zip">Download Flash for Windows x64 ↓</a></h2>
+<h2 align="center"><a href="https://github.com/Abhishekks3003/Flash/releases/download/build-4/Flash-Windows-x64.zip">Download Flash for Windows x64 ↓</a></h2>
 
 <p align="center">
   Windows 10 &amp; 11 · Portable ZIP · 126 MB ·
-  <a href="https://github.com/Abhishekks3003/Flash/releases/tag/build-3">Build 3</a> ·
-  <a href="https://github.com/Abhishekks3003/Flash/releases/download/build-3/Flash-Windows-x64.zip.sha256">SHA-256</a>
+  <a href="https://github.com/Abhishekks3003/Flash/releases/tag/build-4">Build 4</a> ·
+  <a href="https://github.com/Abhishekks3003/Flash/releases/download/build-4/Flash-Windows-x64.zip.sha256">SHA-256</a>
 </p>
 
 <picture>
@@ -20,6 +20,8 @@
 </picture>
 
 <p align="center"><sub>Dashboard preview with sample downloads · <a href="docs/screenshots/downloads-light.svg">Light</a> / <a href="docs/screenshots/downloads-dark.svg">Dark</a></sub></p>
+
+**Updating to Build 4?** The playlist detection fix is in extension **1.8.1**. Open **… → Browser setup** in the new copy of Flash, load its `extension` folder in your browser and refresh the video tab. Start a new download so Flash can pick up the current playlist.
 
 ## Get started
 
@@ -106,7 +108,7 @@ In PowerShell, open the folder containing the ZIP and run
 Get-FileHash -Algorithm SHA256 .\Flash-Windows-x64.zip
 ```
 
-Compare the result with the [Build 3 checksum](https://github.com/Abhishekks3003/Flash/releases/download/build-3/Flash-Windows-x64.zip.sha256). A match confirms that your copy matches the release file. It does not verify the publisher's identity.
+Compare the result with the [Build 4 checksum](https://github.com/Abhishekks3003/Flash/releases/download/build-4/Flash-Windows-x64.zip.sha256). A match confirms that your copy matches the release file. It does not verify the publisher's identity.
 
 </details>
 
