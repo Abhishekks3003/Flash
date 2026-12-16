@@ -1,3 +1,4 @@
+param([switch]$Benchmark)
 # Headless checks only. No browser, startup registration or desktop instance.
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath (Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path
@@ -16,6 +17,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Transfer probe build failed.' }
     python AppFiles/Tests/transfer_probe.py $probe
     if ($LASTEXITCODE -ne 0) { throw 'Transfer probe failed.' }
+    if ($Benchmark) {
+        python AppFiles/Tests/speed_check.py $probe
+        if ($LASTEXITCODE -ne 0) { throw 'Speed benchmark failed.' }
+    }
 } finally {
     if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe }
     if (Test-Path -LiteralPath $driver) { Remove-Item -LiteralPath $driver }

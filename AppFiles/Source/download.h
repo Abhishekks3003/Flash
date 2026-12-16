@@ -16,7 +16,10 @@ using PaceCallback = std::function<void(unsigned long)>;
 struct SourceUnavailable : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+long long savedDirectBytes(const std::wstring& path,long long contiguous);
 struct TransientTransfer : std::runtime_error {
+    unsigned retryAfter=0;
+    TransientTransfer(const char* s,unsigned delay):std::runtime_error(s),retryAfter(delay){}
     using std::runtime_error::runtime_error;
 };
 bool sameAsset(const std::wstring& saved,const std::wstring& candidate);

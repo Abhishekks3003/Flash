@@ -5,10 +5,16 @@
 #include <windows.h>
 #include <wininet.h>
 #include <string>
+#include <atomic>
+static std::atomic<unsigned> requests{0},http2{0};
 static std::wstring fixture;
 static HINTERNET openProbe(HINTERNET h,LPCWSTR url,LPCWSTR headers,DWORD n,DWORD flags,DWORD_PTR ctx){
     if(!fixture.empty() && std::wstring(url)==L"https://flash.invalid/page")url=fixture.c_str();
-    return InternetOpenUrlW(h,url,headers,n,flags,ctx);
+    ++requests;
+    auto request=InternetOpenUrlW(h,url,headers,n,flags,ctx);
+    DWORD used=0,size=sizeof(used);
+    if(request && InternetQueryOptionW(request,149,&used,&size) && (used&2))++http2;
+    return request;
 }
 #define InternetOpenUrlW openProbe
 #include "../Source/download.cpp"
@@ -28,11 +34,31 @@ int main(){
             if(fresh.empty() || !sameAsset(url,fresh))return 5;
             url=fresh;
         }
+        if(mode==L"auto" || mode==L"single"){
+            engine::preference()=mode==L"single"?1:0;
+            DWORD start=GetTickCount(),first=0;
+            auto result=run(url,path,[&](long long n,long long){
+                if(n && !first)first=GetTickCount()-start;
+                return true;
+            });
+            std::cout<<"elapsed_ms="<<GetTickCount()-start<<" first_ms="<<first
+                     <<" requests="<<requests.load()<<" http2="<<http2.load()<<std::endl;
+            return result==DownloadResult::complete?0:10;
+        }
         if(mode==L"protocol"){
             engine::Session session;
             DWORD flag=2;
             BOOL ok=InternetSetOptionW(session.h,148,&flag,sizeof(flag));
             std::cout<<"WinINet option 148: "<<ok<<" error="<<(ok?0:GetLastError())<<std::endl;
+        }
+        if(mode==L"pause-gap"){
+            auto result=run(url,path,[](long long got,long long){return got<(6<<20);});
+            if(result!=DownloadResult::paused)return 7;
+            WIN32_FILE_ATTRIBUTE_DATA attr{};
+            if(!GetFileAttributesExW((path+L".part").c_str(),GetFileExInfoStandard,&attr))return 8;
+            long long saved=savedDirectBytes(path,attr.nFileSizeLow);
+            std::cout<<"Contiguous "<<attr.nFileSizeLow<<" saved "<<saved<<std::endl;
+            return saved>=(6<<20) && saved>attr.nFileSizeLow?0:9;
         }
         return run(url,path)==DownloadResult::complete?0:6;
     }catch(const std::exception& e){std::cerr<<e.what()<<std::endl;return 1;}

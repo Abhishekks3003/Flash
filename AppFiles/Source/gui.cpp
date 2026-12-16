@@ -20,16 +20,20 @@
 #include <deque>
 #include <cmath>
 #include <map>
+#include <set>
 #include "download.h"
+#include "number_text.h"
 #include <oleauto.h>
 #include <wincrypt.h>
 #include "engine_pool.h"
+#include "http_retry.h"
 
 using std::wstring;
 namespace {
 constexpr UINT progressMsg=WM_APP+1, doneMsg=WM_APP+2;
 enum { addId=101,pauseId,resumeId,removeId,folderId,openId,detailsId,cancelId,themeId,resetDeleteId,redownloadId,
-       pauseAllId,resumeAllId,clearDoneId,priorityId,findId,shortcutsId,newestId,refreshId,settingsId,schedulerId,queueViewId,
+       pauseAllId,resumeAllId,clearDoneId,priorityId,findId,shortcutsId,newestId,refreshId,settingsId,schedulerId,queueViewId,batchId,
+       browserSetupId, browserDisconnectId,
        tasksMenu=160,fileMenu,downloadsMenu,viewMenu,helpMenu,
        allTab=180,activeTab,queuedTab,pausedTab,completeTab,failedTab,videoTab,documentTab,archiveTab,programTab,moreId };
 enum class Removal { ask, entry, file, permanent };
@@ -40,8 +44,6 @@ bool resumableState(State state){return state==State::paused || state==State::wa
 bool retryable(State state){return state==State::failed || state==State::cancelled;}
 bool activeTransfer(State state){return state==State::queued || state==State::downloading;}
 struct Connection {long long bytes=0; wstring state;long long assigned=-1;DownloadSpan span;};
-struct ConnectionUpdate {int id; long long bytes; const wchar_t* state;long long assigned;DownloadSpan span;};
-constexpr UINT connectionMsg=WM_APP+3;
 struct ManifestProbe {
     wstring url,ref;
     std::vector<DWORD> sizes;
@@ -77,14 +79,32 @@ struct Artwork {
     std::atomic<bool> ready{false};
     ~Artwork(){if(image)DeleteObject(image);if(icon)DestroyIcon(icon);}
 };
+struct Progress { long long bytes,total,network;bool estimated,finishing;int segmentsDone,segmentsTotal; };
+// Worker-owned snapshots. At most one UI wakeup is pending per job.
+// All strings and counters are copied before the worker can reuse them.
+struct TransferUpdates {
+    CRITICAL_SECTION lock;
+    std::map<int,Connection> connections;
+    Progress progress{};
+    bool hasProgress=false,posted=false;
+    TransferUpdates(){InitializeCriticalSection(&lock);}
+    ~TransferUpdates(){DeleteCriticalSection(&lock);}
+    struct Guard {
+        CRITICAL_SECTION& lock;
+        explicit Guard(TransferUpdates& u):lock(u.lock){EnterCriticalSection(&lock);}
+        ~Guard(){LeaveCriticalSection(&lock);}
+    };
+};
 struct Job {
+    TransferUpdates updates;
     Source source;
     bool redownloading=false,refreshed=false,needsLink=false;
     std::atomic<bool> resolving{false};
     int viewIndex=-1; // UI thread only. A hidden transfer has no ListView row.
     std::atomic<bool> stop{false};
     int priority=1;
-    bool automatic=false,scheduled=false,returnToQueue=false;
+    bool automatic=false,scheduled=false,returnToQueue=false,resumeToQueue=false;
+    unsigned batch=0;
     CompletionAction onComplete=CompletionAction::prompt;
     std::atomic<int> resumable{-1};
     LONG limit=0,share=0;
@@ -137,6 +157,11 @@ struct Job {
     State state=State::queued;
     bool running() const {return state==State::downloading || state==State::pausing || state==State::cancelling;}
     void requestPause(){scheduled=false;returnToQueue=false;if(state!=State::cancelling)state=State::pausing;stop.store(true);}
+    void pauseByUser(){
+        resumeToQueue=scheduled || state==State::waiting;
+        if(state==State::downloading)requestPause();
+        else{state=State::paused;scheduled=false;}
+    }
     long long received=0,total=-1;
     int segmentsDone=0,segmentsTotal=0;
     double speed=0;
@@ -145,96 +170,20 @@ struct Job {
     bool reconnecting=false;
     std::deque<std::pair<DWORD,long long>> samples;
 };
-struct Progress { long long bytes,total,network;bool estimated,finishing;int segmentsDone,segmentsTotal; };
 struct Result { State state; wstring error,replacement; bool needsLink=false; };
 std::vector<std::unique_ptr<Job>> jobs;
 constexpr size_t maxDownloads=10;
-// Weighted max-min sharing. Reclaim bandwidth from demand-limited sources
-// before capping busy transfers. Keep one hungry source free to discover
-// extra capacity and give all sources an uncapped probe periodically.
-int choosePriority(const Job& j,bool competing){
-    if(j.total<=0 || j.estimated || !competing)return 1;
-    long long left=std::max(0LL,j.total-j.received);
-    if(left<=8LL*1024*1024 || left<=j.total/20)return 2;
-    return left>=256LL*1024*1024?0:1;
-}
-void row(int);
-void balanceBandwidth(){
-    size_t competing=0;
-    for(auto& p:jobs)if(activeTransfer(p->state))++competing;
-    for(size_t i=0;i<jobs.size();++i){
-        auto& j=*jobs[i];
-        if(!j.automatic)continue;
-        int level=choosePriority(j,competing>1);
-        if(j.priority!=level){j.priority=level;row(int(i));}
-    }
-    static double capacity=0;
-    static DWORD lastProbe=0;
-    DWORD now=GetTickCount();
-    struct Flow {Job* job;double weight,limit;bool fixed;};
-    Flow live[maxDownloads];int count=0;
-    double total=0,weight=0;
-    bool constrained=false;
-    for(auto& p:jobs){
-        Job& j=*p;
-        if(j.state!=State::downloading || j.finishing || j.speed<=0 || now-j.lastData>3000){
-            j.setShare(0);continue;
-        }
-        double w=double(1<<j.priority);
-        double limit=j.limit?double(j.limit):2e9;
-        live[count++]={&j,w,limit,false};
-        weight+=w;total+=j.speed;constrained|=j.share!=0;
-    }
-    if(count<2){
-        if(count)live[0].job->setShare(0);
-        capacity=0;lastProbe=now;return;
-    }
-    capacity=std::max(total,capacity*(constrained?.975:.88));
-    if(now-lastProbe>=18000){
-        lastProbe=now;
-        for(int i=0;i<count;++i)live[i].job->setShare(0);
-        return;
-    }
-    double budget=capacity*1.03;
-    for(int pass=0;pass<count && weight>0;++pass){
-        bool changed=false;
-        for(int i=0;i<count && weight>0;++i){
-            auto& f=live[i];if(f.fixed)continue;
-            Job& j=*f.job;
-            double target=budget*f.weight/weight;
-            bool limitedByApp=j.share && j.speed>=.80*j.share;
-            double demand=f.limit;
-            if(!limitedByApp && j.speed<.78*target)
-                demand=std::min(demand,std::max(16384.,j.speed*1.12));
-            if(demand>=target)continue;
-            budget-=demand;weight-=f.weight;f.fixed=true;changed=true;
-            j.setShare(0); // Keeps the user's independent hard cap.
-        }
-        if(!changed)break;
-    }
-    if(weight<=0)return;
-    int freeLane=-1;
-    for(int i=0;i<count;++i){
-        auto& f=live[i];if(f.fixed)continue;
-        auto& j=*f.job;
-        if(freeLane<0 || j.speed/f.weight<live[freeLane].job->speed/live[freeLane].weight)freeLane=i;
-    }
-    for(int i=0;i<count;++i){
-        auto& f=live[i];if(f.fixed)continue;
-        auto& j=*f.job;
-        double target=budget*f.weight/weight;
-        if(i==freeLane || j.speed<target*(j.share?.78:1.06)){j.setShare(0);continue;}
-        if(j.share)target=.55*j.share+.45*target;
-        j.setShare(LONG(std::min(2e9,std::max(16384.,target))));
-    }
-}
+#include "bandwidth.h"
 // Only the UI thread changes the queue. Running jobs stay alive until doneMsg.
 size_t runningCount(){
     return std::count_if(jobs.begin(),jobs.end(),[](const std::unique_ptr<Job>& j){return j->running();});
 }
 bool pauseAll(){
     bool pending=false;
-    for(auto& job:jobs)if(job->running()){job->requestPause();pending=true;}
+    for(auto& job:jobs)if(job->running()){
+        if(job->state==State::downloading)job->requestPause();
+        pending=true;
+    }
     return pending;
 }
 HWND window,list,searchBox,detail,emptyList,summary,themeButton,totalSpeed;
@@ -363,16 +312,21 @@ bool readText(FILE* f,wstring& s) {
     DWORD n; if(fread(&n,sizeof(n),1,f)!=1 || n>65536) return false;
     s.resize(n); return !n || fread(&s[0],sizeof(wchar_t),n,f)==n;
 }
-void save() {
+bool save() {
     wstring tmp=history+L".tmp";
     FILE* f=history.empty()?nullptr:_wfopen(tmp.c_str(),L"wb");
     bool ok=f!=nullptr;
     if(f) {
         for(auto& j:jobs) {
-            int complete=(j->resolution?4:2)+int(j->state==State::complete)+(j->stream?8:0)+(j->referrer.empty()?0:16)
+            // Keep the legacy record length. The upper half of the flags
+            // stores the batch ID, with zero reserved for individual jobs.
+            bool waiting=j->state==State::waiting || (j->scheduled && j->state==State::queued)
+                         || (j->returnToQueue && j->state==State::pausing);
+            unsigned complete=(j->batch<<16)+(j->resumeToQueue?16384:0)
+                +(j->resolution?4:2)+int(j->state==State::complete)+(j->stream?8:0)+(j->referrer.empty()?0:16)
                 +(j->automatic?8192:0)+(j->priority==0?32:j->priority==2?64:0)
                 +(j->source.url.empty()?0:128)+(j->source.redirect?256:0)+(j->redownloading?512:0)
-                +(j->state==State::cancelled?1024:j->state==State::failed?2048:j->state==State::waiting?4096:0);
+                +(j->state==State::cancelled?1024:j->state==State::failed?2048:waiting?4096:0);
             ok=ok && writeText(f,j->url) && writeText(f,j->path)
                 && fwrite(&complete,sizeof(complete),1,f)==1 && writeText(f,j->description);
             if(!j->referrer.empty())ok=ok && writeText(f,j->referrer);
@@ -382,8 +336,9 @@ void save() {
         if(ok)ok=fflush(f)==0 && _commit(_fileno(f))==0;
         ok=fclose(f)==0 && ok;
     }
-    if(!ok || !MoveFileExW(tmp.c_str(),history.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-        SetWindowTextW(detail,L"Could not save download history.");
+    ok=ok && MoveFileExW(tmp.c_str(),history.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+    if(!ok)SetWindowTextW(detail,L"Could not save download history.");
+    return ok;
 }
 long long fileSize(const wstring& path) {
     WIN32_FILE_ATTRIBUTE_DATA a{};
@@ -395,8 +350,10 @@ long long savedMediaBytes(const Job&);
 void load() {
     FILE* f=_wfopen(history.c_str(),L"rb"); if(!f)return;
     while(true) {
-        std::unique_ptr<Job> j(new Job); int complete;
+        std::unique_ptr<Job> j(new Job); unsigned complete;
         if(!readText(f,j->url)||!readText(f,j->path)||fread(&complete,sizeof(complete),1,f)!=1)break;
+        j->batch=complete>>16;
+        j->resumeToQueue=(complete&16384)!=0;
         j->automatic=(complete&8192)!=0;
         j->priority=(complete&64)?2:(complete&32)?0:1;
         bool hasReferrer=(complete&16)!=0;
@@ -420,6 +377,7 @@ void load() {
             continue;
         }
         j->received=fileSize(complete?j->path:j->path+L".part");
+        if(!complete && !mediaJob(*j))j->received=savedDirectBytes(j->path,j->received);
         if(!complete && mediaJob(*j) && !j->legacyMedia){
             j->received=savedMediaBytes(*j);
         }
@@ -614,13 +572,12 @@ void actions() {
     }else SetWindowTextW(detail,j?(j->error.empty()?j->path:j->error).c_str():L"");
     int counts[failedTab-allTab+1]={};
     counts[0]=jobs.size();
-    bool canPause=false,manualQueue=false;
+    bool canPause=false;
     for(auto& item:jobs){
         ++counts[tabFor(item->state)-allTab];
-        manualQueue|=item->state==State::waiting;
         if(item->state==State::downloading || item->state==State::queued)canPause=true;
     }
-    enable(pauseAllId,canPause);enable(resumeAllId,manualQueue || counts[pausedTab-allTab]>0);
+    enable(pauseAllId,canPause);enable(resumeAllId,counts[pausedTab-allTab]>0);
     enable(clearDoneId,counts[completeTab-allTab]>0);
     const wchar_t* names[]={L"All Downloads",L"Active",L"Queued",L"Paused",L"Completed",L"Failed"};
     for(int k=0;k<=failedTab-allTab;++k){
@@ -703,22 +660,7 @@ void refreshView(int tab){
     for(int id=allTab;id<=programTab;++id)InvalidateRect(GetDlgItem(window,id),nullptr,FALSE);
     rebuilding=false;actions();
 }
-void updateConnection(Job& job,int id,long long bytes,const wchar_t* state,long long assigned,DownloadSpan span={}){
-    ConnectionUpdate event{id,bytes,state,assigned,span};
-    SendMessageW(window,connectionMsg,(WPARAM)&job,(LPARAM)&event);
-}
-bool reportMetrics(Job& job,long long bytes,long long total,long long network,bool estimated,bool finishing,
-                   int segmentsDone=0,int segmentsTotal=0,bool force=false) {
-    DWORD now=GetTickCount();
-    if(job.firstReport || now-job.lastReport>=180 || finishing || force) {
-        Progress p{bytes,total,network,estimated,finishing,segmentsDone,segmentsTotal}; SendMessageW(window,progressMsg,(WPARAM)&job,(LPARAM)&p);
-        job.firstReport=false; job.lastReport=now;
-    }
-    return !job.stop.load();
-}
-bool report(Job& job,long long bytes,long long total){
-    return reportMetrics(job,bytes,total,bytes,false,false);
-}
+#include "transfer_updates.h"
 bool youtubeWatch(const wstring& url) {
     const wstring prefix=L"https://www.youtube.com/watch?v=";
     return url.size()==prefix.size()+11 && url.compare(0,prefix.size(),prefix)==0 &&
@@ -750,12 +692,34 @@ bool mediaJob(const Job& j){
 }
 wstring programDirectory(){
     wchar_t module[MAX_PATH];
-    if(!GetModuleFileNameW(nullptr,module,MAX_PATH))throw std::runtime_error("Cannot locate downloader.");
+    DWORD n=GetModuleFileNameW(nullptr,module,MAX_PATH);
+    if(!n || n>=MAX_PATH)throw std::runtime_error("Extract Flash to a shorter folder path.");
     wstring path(module);return path.substr(0,path.find_last_of(L'\\')+1);
 }
 wstring mediaExecutable(){
     wstring dir=programDirectory()+L"AppFiles\\",fast=dir+L"media-runtime\\yt-dlp.exe";
     return GetFileAttributesW(fast.c_str())!=INVALID_FILE_ATTRIBUTES?fast:dir+L"yt-dlp.exe";
+}
+bool regularFile(const wstring& file){
+    DWORD flags=GetFileAttributesW(file.c_str());
+    return flags!=INVALID_FILE_ATTRIBUTES && !(flags&FILE_ATTRIBUTE_DIRECTORY);
+}
+wstring mediaTool(const wchar_t* name){
+    auto local=programDirectory()+L"AppFiles\\tools\\"+name;
+    if(regularFile(local))return local;
+    wchar_t paths[32768],exe[MAX_PATH];
+    DWORD n=GetEnvironmentVariableW(L"PATH",paths,32768);
+    if(!n || n>=32768)return {};
+    n=SearchPathW(paths,name,nullptr,MAX_PATH,exe,nullptr);
+    return n && n<MAX_PATH?exe:L"";
+}
+wstring mediaOptions(){
+    auto dir=programDirectory()+L"AppFiles\\tools";
+    auto node=dir+L"\\node.exe";
+    wstring options=regularFile(node)?L"--js-runtimes \"node:"+node+L"\"":L"--js-runtimes node";
+    if(regularFile(dir+L"\\ffmpeg.exe") && regularFile(dir+L"\\ffprobe.exe"))
+        options+=L" --ffmpeg-location \""+dir+L"\"";
+    return options;
 }
 bool validReferrer(const wstring& ref){
     if(ref.empty())return true;
@@ -815,7 +779,7 @@ std::shared_ptr<PreparedVideo> prepareVideo(const wstring& url,const wstring& re
     STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=output;si.hStdError=nul;si.hStdInput=nul;
     PROCESS_INFORMATION pi{};
     wstring exe=mediaExecutable(),command=L"\""+exe+L"\" --ignore-config --no-playlist --playlist-items 1 --no-plugin-dirs "
-        L"--js-runtimes node --dump-single-json"+streamHeaders(ref)+L" -- \""+url+L"\"";
+        +mediaOptions()+L" --dump-single-json"+streamHeaders(ref)+L" -- \""+url+L"\"";
     bool launched=nul!=INVALID_HANDLE_VALUE && prepared->group &&
         SetInformationJobObject(prepared->group,JobObjectExtendedLimitInformation,&limits,sizeof(limits)) &&
         CreateProcessW(exe.c_str(),&command[0],nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED,nullptr,nullptr,&si,&pi);
@@ -838,11 +802,12 @@ bool stageOwned(const Job& j){
     if(!f)return false;
     wstring url;bool ok=readText(f,url) && url==j.url;fclose(f);return ok;
 }
+namespace adaptive { long long checkpointBytes(const wstring& path); }
 long long savedMediaBytes(const Job& j){
     if(!stageOwned(j))return 0;
     auto base=stageDir(j)+L"\\media.";
     if(GetFileAttributesW((base+L"native.state").c_str())!=INVALID_FILE_ATTRIBUTES)
-        return fileSize(base+L"native.video")+fileSize(base+L"native.audio");
+        return adaptive::checkpointBytes(base+L"native.state");
     // Split YouTube downloads use media.f<format>.mp4.part and a separate
     // audio track. Never include fragments, merge scratch files or sidecars.
     long long whole=fileSize(base+L"mp4.part");
@@ -904,12 +869,8 @@ wstring qualityText(DWORD size){
 }
 // Probe the actual video stream, independently of yt-dlp's selected-format metadata.
 DWORD videoDimensions(const wstring& path){
-    wchar_t exe[MAX_PATH]={};
-    wchar_t paths[32768]={};
-    DWORD n=GetEnvironmentVariableW(L"PATH",paths,32768);
-    if(!n || n>=32768)return 0;
-    n=SearchPathW(paths,L"ffprobe.exe",nullptr,MAX_PATH,exe,nullptr);
-    if(!n || n>=MAX_PATH)return 0;
+    auto exe=mediaTool(L"ffprobe.exe");
+    if(exe.empty())return 0;
     wstring cmd=L"\""+wstring(exe)+L"\" -v error -select_streams V:0 -show_entries stream=width,height -of csv=p=0:s=x -i \""+path+L"\"";
     LaunchGuard launch;
     SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
@@ -920,7 +881,7 @@ DWORD videoDimensions(const wstring& path){
     si.hStdInput=nul;si.hStdError=nul;si.hStdOutput=writer;
     PROCESS_INFORMATION pi{};
     bool started=nul!=INVALID_HANDLE_VALUE && SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0) &&
-        CreateProcessW(exe,&cmd[0],nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi);
+        CreateProcessW(exe.c_str(),&cmd[0],nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi);
     CloseHandle(writer);
     if(nul!=INVALID_HANDLE_VALUE)CloseHandle(nul);
     if(!started){CloseHandle(reader);return 0;}
@@ -986,12 +947,14 @@ DownloadResult downloadMedia(Job& job) {
         usingPrepared=true;
         source=L" --load-info-json \""+prepared->path+L"\"";
     }else if(prepared && !prepared->resumeSnapshot && GetTickCount()-prepared->created<120000){
+        DWORD waitStarted=GetTickCount();
         while(WaitForSingleObject(prepared->process,40)==WAIT_TIMEOUT){
             if(job.stop.load()){
                 job.preparation=prepared;
                 return DownloadResult::paused;
             }
-            if(GetTickCount()-prepared->created>=24000)break;
+            // Never hold Start behind the entire background metadata lookup.
+            if(GetTickCount()-waitStarted>=450)break;
         }
         DWORD status=1;
         if(GetExitCodeProcess(prepared->process,&status) && status==0 &&
@@ -1016,9 +979,9 @@ DownloadResult downloadMedia(Job& job) {
     }
     wstring plugins=programDirectory()+L"AppFiles\\transfer_plugins";
     int cap=engine::fairLimit(engine::ceiling());
-    wstring command=L"\""+exe+L"\" --ignore-config --no-playlist --playlist-items 1 --no-overwrites --continue --js-runtimes node "
-        L"--no-plugin-dirs --plugin-dirs \""+plugins+L"\" --use-postprocessor \"TransferDetails:when=before_dl;ceiling="+adaptive::num(cap)+L"\" --no-progress "
-        L"--concurrent-fragments "+adaptive::num(std::min(8,cap))+L" --buffer-size 128K --hls-prefer-native "+
+    wstring command=L"\""+exe+L"\" --ignore-config --no-playlist --playlist-items 1 --no-overwrites --continue "+mediaOptions()+
+        L" --no-plugin-dirs --plugin-dirs \""+plugins+L"\" --use-postprocessor \"TransferDetails:when=before_dl;ceiling="+adaptive::num(cap)+L"\" --no-progress "
+        L"--concurrent-fragments "+adaptive::num(std::min(16,cap))+L" --buffer-size 128K --hls-prefer-native "+
         streamHeaders(job.referrer)+L" -f \""+selector+L"\" --merge-output-format mp4 "+(job.stream?L"--remux-video mp4 ":L"")+L"-o \""+output+L"\""+source;
     struct PipeHandle {
         HANDLE h=nullptr;
@@ -1216,16 +1179,21 @@ unsigned __stdcall worker(void* ptr) {
     catch(const std::exception& e) { std::string s=e.what();result.state=State::failed;result.error.assign(s.begin(),s.end()); }
     SendMessageW(window,doneMsg,(WPARAM)&j,(LPARAM)&result); return 0;
 }
-void pump() {
+bool scheduleActive();
+void pump(bool persist=false) {
     if(closing)return;
+    bool admittedScheduled=false;
     size_t busy=runningCount();
     engine::activeJobs().store(int(busy));
     while(busy<maxDownloads){
         Job* j=nullptr;
-        for(auto& candidate:jobs)if(candidate->state==State::queued &&
+        bool allowScheduled=scheduleActive();
+        for(auto& candidate:jobs)if(candidate->state==State::queued && (!candidate->scheduled || allowScheduled) &&
             (!j || candidate->priority>j->priority))j=candidate.get();
         if(!j)break;
-        j->attemptBase=j->connections.size();j->state=State::downloading;
+        admittedScheduled|=j->scheduled;
+        j->resumeToQueue=false;
+        j->connections.clear();j->attemptBase=0;j->state=State::downloading;
         j->sampled=0;j->samples.clear();j->speed=0;
         j->reconnecting=j->received>0;
         if(!j->reconnecting){j->estimated=false;j->segmentsDone=j->segmentsTotal=0;}
@@ -1234,9 +1202,10 @@ void pump() {
         j->setShare(0);j->resumable.store(-1);j->lastData=0;j->tick=0;j->debt=0;
         uintptr_t h=_beginthreadex(nullptr,0,worker,j,0,nullptr);
         if(h){CloseHandle((HANDLE)h);++busy;engine::activeJobs().store(int(busy));}
-        else{j->state=State::failed;j->error=L"Could not start download.";}
+        else{j->scheduled=false;j->state=State::failed;j->error=L"Could not start download.";}
         row(indexOf(j));
     }
+    if(admittedScheduled || persist)save();
     actions();
 }
 void enqueue(wstring u, wstring p, bool later=false, const wstring& description=L"", std::shared_ptr<PreparedVideo> preparation=nullptr,DWORD resolution=0,bool stream=false,const wstring& ref=L"",int priority=1,Source source={},bool redownloading=false,bool manualQueue=false,const wstring& browserTracks=L"") {
@@ -1325,8 +1294,7 @@ void forget(int i,bool batch=false){
 void pauseTransfer(Job& j){
     int i=indexOf(&j);
     if(i<0 || j.cancelling || !activeTransfer(j.state))return;
-    if(j.state==State::queued){j.state=State::paused;j.scheduled=false;}
-    else j.requestPause();
+    j.pauseByUser();
     row(i);actions();save();
 }
 // Only called after the writer has closed, or for a job with no worker.
@@ -1336,7 +1304,7 @@ void finishCancellation(Job& j){
     if(clearPartial(j)){
         // Discard partial data only. History removal belongs to Delete.
         if(j.progressWindow)DestroyWindow(j.progressWindow);
-        j.scheduled=j.returnToQueue=false;j.state=State::cancelled;j.cancelling=false;j.legacyMedia=false;j.cleanupRetries=0;
+        j.scheduled=j.returnToQueue=j.resumeToQueue=false;j.state=State::cancelled;j.cancelling=false;j.legacyMedia=false;j.cleanupRetries=0;
         j.received=0;j.total=-1;j.speed=0;j.finishing=false;j.estimated=false;
         j.segmentsDone=j.segmentsTotal=0;j.resumable.store(0);
         std::vector<Connection>().swap(j.connections);j.attemptBase=0;j.samples.clear();
@@ -1846,8 +1814,9 @@ bool occupied(const wstring& path){
         GetFileAttributesW((path+L".part").c_str())!=INVALID_FILE_ATTRIBUTES ||
         std::any_of(jobs.begin(),jobs.end(),[&](const std::unique_ptr<Job>& j){return !_wcsicmp(path.c_str(),j->path.c_str());});
 }
+const wchar_t* const transferSuffixes[]={L".part",L".part.state",L".part.lock",L".part.ytdl",L".dm-transfer"};
 bool hasTransferData(const wstring& path){
-    for(const auto* suffix:{L".part",L".part.state",L".part.lock",L".part.ytdl",L".dm-transfer"}){
+    for(const auto* suffix:transferSuffixes){
         if(GetFileAttributesW((path+suffix).c_str())!=INVALID_FILE_ATTRIBUTES)return true;
     }
     return false;
@@ -2055,7 +2024,8 @@ INT_PTR CALLBACK infoProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         wchar_t path[MAX_PATH]={};lstrcpynW(path,value(GetDlgItem(h,203)).c_str(),MAX_PATH);
         OPENFILENAMEW d{};d.lStructSize=sizeof(d);d.hwndOwner=h;d.lpstrFile=path;d.nMaxFile=MAX_PATH;
         d.Flags=OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;d.lpstrTitle=L"Choose folder and file name";
-        if(GetSaveFileNameW(&d) && IsWindow(h))infoSetPath(h,path);return TRUE;
+        if(GetSaveFileNameW(&d) && IsWindow(h))infoSetPath(h,path);
+        return TRUE;
     }
     if(id!=IDOK && id!=208)return FALSE;
     wstring path=value(GetDlgItem(h,203));auto slash=path.find_last_of(L"\\/");
@@ -2196,6 +2166,13 @@ int offerLink(const wstring& url,const wstring& name,const Source& source,DWORD 
     if(answer!=IDYES || !p->dialog)return 0;
     return useLink(*p,url,source,stream,ref)?1:0;
 }
+wstring downloadsFolder(){
+    const GUID downloads={0x374de290,0x123f,0x4565,{0x91,0x64,0x39,0xc4,0x92,0x5e,0x46,0x7b}};
+    using Locate=HRESULT(WINAPI*)(const GUID&,DWORD,HANDLE,wchar_t**);
+    auto locate=reinterpret_cast<Locate>(GetProcAddress(GetModuleHandleW(L"shell32.dll"),"SHGetKnownFolderPath"));
+    wchar_t* folder=nullptr;if(!locate || FAILED(locate(downloads,0,nullptr,&folder)))return {};
+    wstring result(folder);CoTaskMemFree(folder);return result;
+}
 int promptDownload(const wstring& url,const wstring& name,bool browserFile,const wstring& direct=L"",bool manual=false,DWORD picked=0,bool stream=false,const wstring& ref=L"",const wstring& title=L"",Source source={},const wstring& tracks=L"",const std::vector<DWORD>& levels={}){
     if(!manual && linkPrompt){
         bool useDirect=!picked && !direct.empty();
@@ -2211,11 +2188,9 @@ int promptDownload(const wstring& url,const wstring& name,bool browserFile,const
             }
         }
     }
-    const GUID downloads={0x374de290,0x123f,0x4565,{0x91,0x64,0x39,0xc4,0x92,0x5e,0x46,0x7b}};
-    using Locate=HRESULT(WINAPI*)(const GUID&,DWORD,HANDLE,wchar_t**);
-    auto locate=reinterpret_cast<Locate>(GetProcAddress(GetModuleHandleW(L"shell32.dll"),"SHGetKnownFolderPath"));
-    wchar_t* folder=nullptr;if(!locate || FAILED(locate(downloads,0,nullptr,&folder)))return false;
-    DownloadInfo info{url,titledName(title,name),folder,browserFile,std::move(source)};CoTaskMemFree(folder);
+    wstring folder=downloadsFolder();
+    if(folder.empty())return false;
+    DownloadInfo info{url,titledName(title,name),folder,browserFile,std::move(source)};
     info.useMetadata=title.empty();
     if(!manual && trayReady && IsWindowVisible(window) && !IsIconic(window))ShowWindow(window,SW_HIDE);
     info.direct=direct;
@@ -2252,6 +2227,7 @@ int captureFile(wstring payload,Source source){
 }
 #include "planner.h"
 #include "context_menu.h"
+#include "browser_setup.h"
 void dashboardMenu(int id){
     HWND button=GetDlgItem(window,moreId);
     RECT rc{};GetWindowRect(button,&rc);
@@ -2278,12 +2254,14 @@ void dashboardMenu(int id){
     menuSurface(menu);
     switch(id){
     case moreId:
+        option(batchId,L"Batch download...");option(schedulerId,L"Scheduler...");
+        option(browserSetupId,L"Browser setup...");divider();
         option(tasksMenu,L"Tasks...");option(fileMenu,L"File...");option(downloadsMenu,L"Downloads...");
         option(viewMenu,L"View...");option(helpMenu,L"Help...");divider();
         option(folderId,L"Open folder");option(redownloadId,L"Re-download");option(clearDoneId,L"Clear completed...");
         break;
     case tasksMenu:
-        option(addId,L"&Add URL...\tCtrl+N");option(redownloadId,L"&Re-download");
+        option(addId,L"&Add URL...\tCtrl+N");option(batchId,L"&Batch download...");option(redownloadId,L"&Re-download");
         divider();option(removeId,L"&Delete...\tDel");option(clearDoneId,L"Clear completed entries...");
         break;
     case fileMenu:
@@ -2309,7 +2287,7 @@ void dashboardMenu(int id){
         for(int k=0;k<3;++k)option(priorityLowId+k,priorities[k]);
         option(priorityAutoId,L"Auto");
         CheckMenuRadioItem(menu,priorityLowId,priorityAutoId,j->automatic?priorityAutoId:priorityLowId+j->priority,MF_BYCOMMAND);break;
-    case helpMenu:option(shortcutsId,L"Keyboard shortcuts");break;
+    case helpMenu:option(shortcutsId,L"Keyboard shortcuts");option(browserDisconnectId,L"Disconnect browsers...");break;
     }
     int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_LEFTALIGN,rc.left,rc.bottom,0,window,nullptr);
     DestroyMenu(menu);
@@ -2321,17 +2299,21 @@ void dashboardMenu(int id){
     }
     SendMessageW(window,WM_COMMAND,cmd,0);
 }
-void changeAll(bool pause){
+bool changeGroupMember(Job& j,bool pause,unsigned batch){
+    if(j.cancelling || (batch && j.batch!=batch))return false;
+    if(pause && (activeTransfer(j.state) || (batch && j.state==State::waiting))){
+        j.pauseByUser();
+    }else if(!pause && j.state==State::paused){
+        j.state=j.resumeToQueue?State::waiting:State::queued;
+        j.resumeToQueue=false;
+    }else return false;
+    return true;
+}
+void changeAll(bool pause,unsigned batch=0){
     for(size_t i=0;i<jobs.size();++i){
-        Job& j=*jobs[i];
-        if(j.cancelling)continue;
-        if(pause && j.state==State::queued){j.state=State::paused;j.scheduled=false;}
-        else if(pause && j.state==State::downloading)j.requestPause();
-        else if(!pause && resumableState(j.state))j.state=State::queued;
-        else continue;
-        row(i);
+        if(changeGroupMember(*jobs[i],pause,batch))row(i);
     }
-    save();pump();
+    if(pause)pump(true);else tickSchedule(true);
 }
 void clearCompleted(){
     if(desktopNotice(window,L"Remove all completed entries from the entire history?\nFiles will stay on disk.",
@@ -2366,15 +2348,21 @@ INT_PTR CALLBACK addressProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     *reinterpret_cast<wstring*>(GetWindowLongPtrW(h,GWLP_USERDATA))=url;
     EndDialog(h,IDOK);return TRUE;
 }
-void addAddress(){
-    wstring url;
-    if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(104),window,addressProc,(LPARAM)&url)!=IDOK || closing)return;
+wstring downloadName(const wstring& url){
     wstring ig=instagramId(url),path=url.substr(0,url.find_first_of(L"?#"));
     wstring name=path.find(L'/',path.find(L"://")+3)==wstring::npos?L"":safeTitle(nameOf(path));
     if(youtubeWatch(url))name=L"YouTube - "+url.substr(url.size()-11)+L".mp4";
     else if(!ig.empty())name=L"Instagram - "+ig+L".mp4";
     bool playlist=adaptive::manifestUrl(url);
     if(playlist)name=name.substr(0,name.find_last_of(L'.'))+L".mp4";
+    return name.empty()?L"download":name;
+}
+#include "batch_dialog.h"
+void addAddress(){
+    wstring url;
+    if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(104),window,addressProc,(LPARAM)&url)!=IDOK || closing)return;
+    wstring name=downloadName(url);
+    bool playlist=adaptive::manifestUrl(url);
     promptDownload(url,name.empty()?L"download":name,false,L"",true,0,playlist);
 }
 LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
@@ -2398,6 +2386,11 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_APP+6:return closing?0:0x444D5101;
     case WM_APP+7:return closing?0:0x444D4D01;
     case showManagerMsg:showManager(hwnd);return 0;
+    case WM_TIMECHANGE:
+        PostMessageW(hwnd,WM_TIMER,13,0);return 0;
+    case WM_POWERBROADCAST:
+        if(wp==PBT_APMRESUMEAUTOMATIC || wp==PBT_APMRESUMESUSPEND)PostMessageW(hwnd,WM_TIMER,13,0);
+        return TRUE;
     case WM_TIMER:
         if(wp==17){
             KillTimer(hwnd,17);flushPending=false;
@@ -2453,7 +2446,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         SendMessageW(totalSpeed,WM_SETFONT,(WPARAM)uiStrong,FALSE);
         applyTheme(isLight);
         newestFirst=!history.empty() && GetPrivateProfileIntW(L"Dashboard",L"NewestFirst",0,settingsPath().c_str())==1;
-        load();loadSchedule();refreshView(allTab);SetFocus(list);return 0;
+        load();loadSchedule();refreshView(allTab);PostMessageW(hwnd,WM_TIMER,13,0);SetFocus(list);return 0;
     }
     case WM_SIZE:
         if(wp!=SIZE_MINIMIZED)layout(LOWORD(lp),HIWORD(lp));
@@ -2506,7 +2499,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_NOTIFY:{
         auto notice=reinterpret_cast<NMHDR*>(lp);
         if(notice->hwndFrom!=list)break;
-        if(notice->code==NM_DBLCLK){
+        if(notice->code==UINT(NM_DBLCLK)){
             int rowId=reinterpret_cast<NMITEMACTIVATE*>(lp)->iItem;
             if(rowId>=0 && size_t(rowId)<visibleJobs.size()){
                 Job& target=*visibleJobs[rowId];
@@ -2536,6 +2529,9 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             return 0;
         }
         int id=LOWORD(wp),i=msg==WM_APP+8?indexOf(reinterpret_cast<Job*>(lp)):selected();
+        if(msg==WM_COMMAND && (id==browserSetupId || id==browserDisconnectId)){
+            browserSetup(hwnd,id==browserSetupId);return 0;
+        }
         if(id==queueViewId){refreshView(queuedTab);InvalidateRect(hwnd,nullptr,FALSE);SetFocus(list);return 0;}
         if(id==schedulerId || id==settingsId){
             DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(id==settingsId?108:109),hwnd,plannerProc,id);
@@ -2550,6 +2546,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         }
         if(id==moreId || (id>=tasksMenu && id<=helpMenu) || id==priorityId){dashboardMenu(id);return 0;}
         if(id>=allTab && id<=programTab){refreshView(id);InvalidateRect(hwnd,nullptr,FALSE);SetFocus(list);return 0;}
+        if(id==batchId){DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(111),hwnd,batchProc,0);return 0;}
         if(id==addId){addAddress();return 0;}
         if(id==findId){SetFocus(searchBox);SendMessageW(searchBox,EM_SETSEL,0,-1);return 0;}
         if(id==pauseAllId || id==resumeAllId){changeAll(id==pauseAllId);return 0;}
@@ -2567,6 +2564,10 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             return 0;
         }
         if(id==propertiesId){showProperties(j);return 0;}
+        if(id==pauseBatchId || id==resumeBatchId){
+            if(j.batch)changeAll(id==pauseBatchId,j.batch);
+            return 0;
+        }
         if(id==openWithId){openWith(j);return 0;}
         if(id==moveFileId){if(ListView_GetSelectedCount(list)==1)moveDownload(j);return 0;}
         if(id==queueNowId || id==queueLaterId || id==unqueueId){queueSelection(id);return 0;}
@@ -2578,11 +2579,10 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                 int idx=indexOf(p);
                 if(idx<0 || p->cancelling || p->state==State::complete)continue;
                 if(id==pauseId){
-                    if(p->state==State::downloading)p->requestPause();
-                    else if(p->state==State::queued){p->state=State::paused;p->scheduled=false;}
+                    if(activeTransfer(p->state))p->pauseByUser();
                 }else if(id==resumeId){
                     if(p->state==State::cancelled){redownload(*p);continue;}
-                    if(resumableState(p->state) || p->state==State::failed)p->state=State::queued;
+                    if(resumableState(p->state) || p->state==State::failed){p->resumeToQueue=false;p->state=State::queued;}
                 }else{
                     p->automatic=id==priorityAutoId;
                     if(!p->automatic)p->priority=id-priorityLowId;
@@ -2623,23 +2623,31 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         }
         if(id==pauseId){pauseTransfer(j);return 0;}
         if(id==resumeId && j.state==State::cancelled){redownload(j);return 0;}
-        if(id==resumeId && (resumableState(j.state) || j.state==State::failed)){j.state=State::queued;pump();}
+        if(id==resumeId && (resumableState(j.state) || j.state==State::failed)){j.resumeToQueue=false;j.state=State::queued;pump();}
         else return 0;
         row(i);actions();save();return 0;
-    }
-    case connectionMsg:{
-        auto active=reinterpret_cast<Job*>(wp);
-        if(indexOf(active)<0 || !active->running())return 0;
-        auto event=reinterpret_cast<ConnectionUpdate*>(lp);
-        size_t index=active->attemptBase+event->id-1;
-        if(index>=active->connections.size())active->connections.resize(index+1);
-        active->connections[index]={event->bytes,event->state,event->assigned,event->span};
-        return 0;
     }
     case progressMsg:{
         auto active=reinterpret_cast<Job*>(wp);
         if(indexOf(active)<0 || !active->running())return 0;
-        auto& j=*active;auto p=(Progress*)lp;DWORD now=GetTickCount();
+        auto& j=*active;
+        std::map<int,Connection> pending;
+        Progress snapshot{};
+        bool available;
+        {
+            TransferUpdates::Guard guard(j.updates);
+            pending.swap(j.updates.connections);
+            snapshot=j.updates.progress;available=j.updates.hasProgress;
+            j.updates.posted=j.updates.hasProgress=false;
+        }
+        for(auto& entry:pending){
+            if(entry.first<1)continue;
+            size_t index=j.attemptBase+entry.first-1;
+            if(index>=j.connections.size())j.connections.resize(index+1);
+            j.connections[index]=std::move(entry.second);
+        }
+        if(!available)return 0;
+        auto p=&snapshot;DWORD now=GetTickCount();
         if(j.samples.empty() || now-j.sampled>=200){
             if(!j.samples.empty() && p->network<j.samples.back().second)j.samples.clear();
             if(!j.samples.empty() && p->network>j.samples.back().second)j.lastData=now;
@@ -2666,6 +2674,9 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case doneMsg:{
         auto finished=reinterpret_cast<Job*>(wp);
         if(indexOf(finished)<0 || !finished->running())return 0;
+        // Completion is sent synchronously for job lifetime safety. It can
+        // overtake posted progress, so drain the last snapshot first.
+        SendMessageW(hwnd,progressMsg,wp,0);
         auto r=(Result*)lp;
         // The engine uses a shared stop signal. Cancel takes precedence over
         // its paused result, but never removes a file already finalized.
@@ -2676,16 +2687,15 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             return 0;
         }
         finished->state=r->state;finished->error=r->error;finished->speed=0;
-        if(finished->returnToQueue && r->state==State::paused && !closing)finished->state=State::waiting;
+        if(finished->returnToQueue && r->state==State::paused)finished->state=State::waiting;
         finished->scheduled=finished->returnToQueue=false;
         for(auto& c:finished->connections)if(c.state==L"Receiving" || c.state==L"Connecting"){
             c.state=stateName(finished->state);
         }
         finished->finishing=false;finished->needsLink=r->needsLink;
-        // Parallel workers report in-flight bytes. Only the contiguous prefix
-        // on disk can be resumed once the transfer has stopped.
+        // Include durable out-of-order blocks when restoring paused progress.
         if(resumableState(finished->state) && !mediaJob(*finished))
-            finished->received=fileSize(finished->path+L".part");
+            finished->received=savedDirectBytes(finished->path,fileSize(finished->path+L".part"));
         else if(resumableState(finished->state) && !finished->legacyMedia && youtubeWatch(finished->url)){
             auto saved=savedMediaBytes(*finished);
             if(saved && (finished->total<=0 || saved<=finished->total))finished->received=saved;

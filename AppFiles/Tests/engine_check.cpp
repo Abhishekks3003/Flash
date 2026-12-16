@@ -13,6 +13,20 @@ int main(){
     if(n<2)return 2;
     try{
         wstring mode=args[1];
+        if(mode==L"portable" && n==4){
+            auto tools=programDirectory()+L"AppFiles\\tools\\";
+            assert(mediaTool(L"ffprobe.exe")==tools+L"ffprobe.exe");
+            assert(adaptive::ffmpegPath()==tools+L"ffmpeg.exe");
+            assert(mediaOptions().find(tools+L"node.exe")!=wstring::npos);
+            Job job;job.url=args[2];job.path=args[3];job.stream=true;
+            job.preparation=prepareVideo(job.url);
+            assert(job.preparation && WaitForSingleObject(job.preparation->process,30000)==WAIT_OBJECT_0);
+            DWORD code=1;
+            assert(GetExitCodeProcess(job.preparation->process,&code) && code==0);
+            assert(downloadMedia(job)==DownloadResult::complete);
+            assert(videoDimensions(job.path)==MAKELONG(160,90));
+            return 0;
+        }
         if(mode==L"rules"){
             Job j;j.total=512LL<<20;j.state=State::paused;
             assert(choosePriority(j,true)==0 && choosePriority(j,false)==1);
@@ -20,6 +34,41 @@ int main(){
             assert(clockValue(L"23:59")==1439 && clockValue(L"24:00")==-1);
             Schedule night{true,1320,120};
             assert(night.inside(0) && night.inside(1320) && !night.inside(120));
+            night.days=1<<6;
+            assert(night.runsOn(1320,6) && night.runsOn(119,0) && !night.runsOn(120,0) && !night.runsOn(60,1));
+            assert(batchLinkKey(L"https://A.org/File?a=b#top")==batchLinkKey(L"https://a.org/File?a=b"));
+            assert(batchLinkKey(L"https://a.org/File?a=b")!=batchLinkKey(L"https://a.org/file?a=b"));
+            assert(batchLinkKey(L"https://a.org/File?a=b")!=batchLinkKey(L"https://a.org/File?a=c"));
+            Job member;member.batch=12;member.state=State::waiting;
+            assert(!changeGroupMember(member,true,13) && !changeGroupMember(member,false,0));
+            assert(changeGroupMember(member,true,12) && member.state==State::paused && member.resumeToQueue);
+            assert(changeGroupMember(member,false,12) && member.state==State::waiting);
+            member.state=State::downloading;member.scheduled=true;
+            assert(changeGroupMember(member,true,12) && member.stop && member.state==State::pausing);
+            assert(!changeGroupMember(member,false,12));
+            member.state=State::paused;
+            assert(changeGroupMember(member,false,12) && member.state==State::waiting);
+            member.state=State::queued;
+            assert(changeGroupMember(member,true,12) && changeGroupMember(member,false,12) && member.state==State::queued);
+            for(auto state:{State::failed,State::cancelled,State::complete}){
+                member.state=state;
+                assert(!changeGroupMember(member,true,12) && !changeGroupMember(member,false,12));
+                assert(!skipExisting(member));
+            }
+            for(int k=0;k<2;++k){
+                std::unique_ptr<Job> flow(new Job);
+                flow->state=State::downloading;flow->speed=k?1e6:12e6;flow->lastData=GetTickCount();
+                flow->setShare(200000);jobs.push_back(std::move(flow));
+            }
+            jobs[0]->limit=8000000;
+            balanceBandwidth();
+            assert(jobs[0]->rate==8000000 && !jobs[1]->rate);
+            jobs[0]->limit=0;jobs[0]->priority=0;jobs[1]->priority=2;
+            // Do not throttle a fast host when the high-priority peer cannot use its share.
+            balanceBandwidth();assert(!jobs[0]->rate && !jobs[1]->rate);
+            jobs[0]->speed=3.5e6;jobs[1]->speed=9.5e6;
+            balanceBandwidth();assert(jobs[0]->rate>0 && jobs[0]->rate<3500000 && jobs[1]->rate==0);
+            jobs.clear();
             engine::Window lanes(32);
             DWORD now=lanes.tick;
             long long bytes=0;
@@ -64,10 +113,38 @@ int main(){
                 j->state=state;j->path=args[3];j->automatic=state!=State::paused;
                 j->url=L"https://example.org/fixture.bin";jobs.push_back(std::move(j));
             }
-            save();jobs.clear();load();
-            assert(jobs.size()==3 && jobs[0]->state==State::waiting && jobs[0]->automatic);
+            jobs[2]->batch=65000;jobs[2]->resumeToQueue=true;
+            for(auto state:{State::queued,State::pausing,State::downloading}){
+                std::unique_ptr<Job> j(new Job);
+                j->state=state;j->path=args[3];j->batch=42;j->scheduled=state!=State::pausing;
+                j->returnToQueue=state==State::pausing;
+                jobs.push_back(std::move(j));
+            }
+            assert(save());jobs.clear();load();
+            assert(jobs.size()==6 && jobs[0]->state==State::waiting && jobs[0]->automatic);
             assert(jobs[1]->state==State::paused && jobs[1]->automatic);
             assert(jobs[2]->state==State::paused && !jobs[2]->automatic);
+            assert(jobs[2]->batch==65000 && jobs[2]->resumeToQueue);
+            assert(jobs[3]->batch==42 && jobs[3]->state==State::waiting);
+            assert(jobs[4]->state==State::waiting && jobs[5]->state==State::paused);
+            auto folder=history.substr(0,history.find_last_of(L"\\/")+1);
+            std::wistringstream links(L"https://example.org/fixture.bin\nhttps://Example.org/asset.bin\n"
+                L"HTTPS://example.org/asset.bin#top\nhttps://other.org/asset.bin\nhttps://example.org/asset.bin.part");
+            std::vector<std::unique_ptr<Job>> batch;
+            int duplicates=0;
+            assert(prepareBatch(links,folder,true,true,batch,duplicates).empty());
+            assert(duplicates==2 && batch.size()==3);
+            assert(batch[0]->batch && batch[0]->batch==batch[2]->batch && batch[0]->state==State::waiting);
+            assert(batch[1]->path==folder+L"asset (1).bin" && batch[2]->path!=batch[0]->path+L".part");
+            assert(batchCollision({L"test.part.state"},L"test") && !batchCollision({L"test"},L"other"));
+            std::wistringstream copies(L"https://example.org/fixture.bin");
+            batch.clear();duplicates=0;
+            assert(prepareBatch(copies,folder,false,false,batch,duplicates).empty());
+            assert(!duplicates && batch.size()==1 && batch[0]->state==State::queued);
+            assert(WritePrivateProfileStringW(L"Schedule",L"Window",L"1 64 1320 120",settingsPath().c_str()));
+            loadSchedule();assert(schedule.runsOn(1,0));
+            assert(WritePrivateProfileStringW(L"Schedule",L"Window",L"1 64 1320",settingsPath().c_str()));
+            loadSchedule();assert(!schedule.enabled);
             return 0;
         }
         if(mode==L"file")return run(args[2],args[3],{},{},{},true)==DownloadResult::complete?0:4;

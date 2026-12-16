@@ -366,7 +366,7 @@ LRESULT View::listEvent(NMHDR* event){
             item.iSubItem==2?connectionInfo(c):c.assigned>0?L"":L"\u2014";
         lstrcpynW(item.pszText,s.c_str(),item.cchTextMax);
     }
-    if(event->code==NM_CUSTOMDRAW){
+    if(event->code==static_cast<UINT>(NM_CUSTOMDRAW)){
         auto d=reinterpret_cast<NMLVCUSTOMDRAW*>(event);
         if(d->nmcd.dwDrawStage==CDDS_PREPAINT)return CDRF_NOTIFYITEMDRAW;
         if(d->nmcd.dwDrawStage==CDDS_ITEMPREPAINT)return CDRF_NOTIFYPOSTPAINT;

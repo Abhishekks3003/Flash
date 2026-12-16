@@ -1,4 +1,5 @@
 #pragma once
+#include "number_text.h"
 // Clear, on-demand HLS and DASH. Manifest URLs are untrusted. They never
 // become local filenames, command-line input, or FFmpeg network protocols.
 namespace adaptive {
@@ -34,7 +35,7 @@ Count integer(const Text& s,Count fallback=0){
     require(s.size()<=16 && s.find_first_not_of(L"0123456789")==Text::npos);
     Count n=wcstoll(s.c_str(),nullptr,10);require(n<=maxValue);return n;
 }
-Text num(Count n){std::wostringstream s;s<<n;return s.str();}
+inline Text num(Count n){return decimal(n);}
 Text trim(const Text& s){
     auto i=s.find_first_not_of(L" \r\n\t");
     return i==Text::npos?L"":s.substr(i,s.find_last_not_of(L" \r\n\t")-i+1);
@@ -81,10 +82,11 @@ struct Reader {
         DWORD code=0,len=sizeof(code);
         if(!r.h || !HttpQueryInfoW(r.h,HTTP_QUERY_STATUS_CODE|HTTP_QUERY_FLAG_NUMBER,&code,&len,nullptr))
             throw TransientTransfer("Stream connection failed.");
-        if(code==408 || code==502 || code==503 || code==504)throw TransientTransfer("Stream temporarily unavailable.");
+        if(code==429 || code==503)
+            throw TransientTransfer("Stream rate limited or busy. Try again later.",engine::retrySeconds(r.h));
+        if(code==408 || code==500 || code==502 || code==504)throw TransientTransfer("Stream temporarily unavailable.");
         if(code==401 || code==403 || code==404 || code==410)
             throw SourceUnavailable("Stream unavailable. Reopen the source to refresh its link.");
-        if(code==429)throw SourceUnavailable("Server rate limit reached. Try again later.");
         if(p.resourceSize){
             require(code==206 && r.header(L"Content-Range")==L"bytes "+bounds+L"/"+num(p.resourceSize));
             auto mime=lowerCase(r.header(L"Content-Type"));

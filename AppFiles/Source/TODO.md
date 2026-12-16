@@ -27,6 +27,9 @@
 - [x] **Scheduler**. The Scheduler toolbar button sets a daily local time
   window for the Manual queue, including overnight windows. Manually paused
   jobs and interrupted transfers remain paused after restart.
+- [x] **Batch and scheduled queue controls**. Right-click a batch member to
+  pause or resume its group. Remember batch membership and waiting jobs on
+  restart, recheck local time on wake, and skip duplicate links by default.
 - [ ] Check both themes, long paths and scaled controls visually at
   100%, 125% and 150%. Check actual scheduled start and stop in the UI.
 
@@ -46,11 +49,13 @@
   connections using measured throughput, latency and error rates.
 - [ ] **Per-connection speed monitoring**. Show each connection's current
   transfer rate in the download details table.
-- [ ] **Dynamic workload balancing**. Extend existing block sizing to assign
-  more pending data to consistently faster connections.
-- [ ] **Slow connection recovery**. Replace persistently slow connections
-  when other connections are healthy, preserving downloaded bytes.
-- [ ] **Intelligent segment splitting**. Extend end-of-download splitting
+- [x] **Dynamic workload balancing**. Size pending byte ranges by recent
+  worker throughput. Let free workers fetch more native media segments
+  while earlier pieces finish, then append them in order.
+- [x] **Slow connection recovery**. Reopen validated ranges at the next
+  byte when other workers are healthy. For native media without a byte
+  validator, retry only the incomplete piece before ordered append.
+- [x] **Intelligent segment splitting**. Extend end-of-download splitting
   to let faster connections take over unfinished ranges from slow ones
   earlier in the transfer, without gaps or duplicate writes.
 - [x] **Automatic network recovery**. Retry native transfers after temporary

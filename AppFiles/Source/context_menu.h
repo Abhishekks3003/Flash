@@ -1,5 +1,6 @@
 #pragma once
-enum { openWithId=2201,moveFileId,queueNowId,queueLaterId,unqueueId,doubleOpenId,doublePropertiesId,propertiesId };
+enum { openWithId=2201,moveFileId,queueNowId,queueLaterId,unqueueId,doubleOpenId,doublePropertiesId,propertiesId,
+       pauseBatchId,resumeBatchId };
 bool doubleOpens=false;
 bool existingDownload(const Job& j){
     if(j.state!=State::complete || j.cancelling)return false;
@@ -90,7 +91,6 @@ void queueSelection(int id){
     for(auto p:snapshot){
         int i=indexOf(p);
         if(i<0 || closing || !queueable(*p))continue;
-        p->scheduled=false;
         if(id==unqueueId){
             if(p->state!=State::queued && p->state!=State::waiting)continue;
             p->state=State::paused;
@@ -100,6 +100,7 @@ void queueSelection(int id){
             p->state=id==queueLaterId?State::waiting:State::queued;
             p->error.clear();
         }
+        p->scheduled=p->resumeToQueue=false;
         row(i);
     }
     save();pump();
@@ -121,7 +122,8 @@ void paintEntry(const DRAWITEMSTRUCT& d){
         switch(d.itemID){
         case openId:return L"\uE8E5";case openWithId:return L"\uE8A7";case folderId:return L"\uE8B7";
         case moveFileId:return L"\uE8AC";case redownloadId:return L"\uE72C";
-        case pauseId:case pauseAllId:return L"\uE769";case resumeId:case resumeAllId:return L"\uE768";
+        case pauseId:case pauseAllId:case pauseBatchId:return L"\uE769";
+        case resumeId:case resumeAllId:case resumeBatchId:return L"\uE768";
         case cancelId:case 2:return L"\uE711";case refreshId:return L"\uE71B";
         case removeId:case clearDoneId:return L"\uE74D";case detailsId:return L"\uE9D9";
         case propertiesId:return L"\uE946";case schedulerId:return L"\uE823";case settingsId:return L"\uE713";
@@ -162,6 +164,16 @@ int contextCommand(HWND h,POINT pt,Job& target){
     divider();
     add(menu,resumeId,many?L"Resume selected":retryable(target.state)?L"Retry download":L"Resume download",IsWindowEnabled(GetDlgItem(h,resumeId)));
     add(menu,pauseId,many?L"Stop selected":L"Stop download",IsWindowEnabled(GetDlgItem(h,pauseId)));
+    if(target.batch && std::all_of(picked.begin(),picked.end(),[&](Job* j){return j->batch==target.batch;})){
+        bool pause=false,resume=false,pausing=false;
+        for(auto& j:jobs)if(j->batch==target.batch && !j->cancelling){
+            pause|=activeTransfer(j->state) || j->state==State::waiting;
+            resume|=j->state==State::paused;
+            pausing|=j->state==State::pausing;
+        }
+        add(menu,pauseBatchId,L"Pause batch",pause);
+        add(menu,resumeBatchId,L"Resume batch",resume && !pausing);
+    }
     add(menu,cancelId,L"Cancel download",!many && !target.cancelling && target.state!=State::complete && target.state!=State::cancelled);
     add(menu,refreshId,L"Refresh download address...",!many && canRelink(target));
     divider();

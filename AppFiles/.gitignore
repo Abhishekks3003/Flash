@@ -1,5 +1,7 @@
 # Local rollback copies and temporary build output
 /DownloadManager.before*.exe
 /DownloadManager.exe
+/VideoBridge.exe
+/Releases/
 __pycache__/
 *.pyc

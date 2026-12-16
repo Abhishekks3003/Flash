@@ -59,10 +59,11 @@ class Local(BaseHTTPRequestHandler):
         self.send_header('Content-Length',str(len(data)))
         self.end_headers()
         try:
-            if url=='/large':
+            # A slow redirect without Accept-Ranges still supports ranges.
+            if url=='/large' or url=='/clip.mp4?oe=2':
                 for i in range(0,len(data),65536):
                     self.wfile.write(data[i:i+65536])
-                    time.sleep(.006)
+                    time.sleep(.006 if url=='/large' else .018)
             else:self.wfile.write(data[:65536] if first else data)
         # Pausing or splitting a range can close a socket before its old end.
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):pass

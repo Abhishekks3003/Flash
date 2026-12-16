@@ -1,5 +1,5 @@
 """Report response-body bytes read by the native yt-dlp downloader."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from collections import deque
 from email.utils import parsedate_to_datetime
 import re
@@ -61,6 +61,29 @@ class _DownloadPacer:
                 if wait <= 0:
                     return
                 time.sleep(min(wait, 0.05))
+
+
+class _Slice:
+    """Half-open media range. The coordinator may shorten its end under sample_lock."""
+    def __init__(self, first, end):
+        self.pos = self.mark = first
+        self.end = end
+        self.checked = time.monotonic()
+        self.slow = self.speed = 0
+        self.split = self.reopen = self.replaced = False
+
+    def sample(self, now, peer, limited):
+        elapsed = now - self.checked
+        if elapsed < .5 or self.replaced:
+            return
+        self.speed = (self.pos - self.mark) / elapsed
+        self.checked, self.mark = now, self.pos
+        if limited or elapsed > 2 or peer < 65536 or self.speed * 4 >= peer:
+            self.slow = 0
+        else:
+            self.slow += elapsed
+        if self.slow >= 3 and self.end - self.pos >= 65536:
+            self.reopen = self.replaced = True
 
 
 class TransferDetailsPP(PostProcessor):
@@ -226,18 +249,24 @@ class TransferDetailsPP(PostProcessor):
                 return tracked_response(response)
 
             template = Request(request) if isinstance(request, str) else request
-            workers = min(self.ceiling, max(2, size // (1024 * 1024)))
+            workers = min(self.ceiling, max(2, size // (2 << 20)))
             pool = ThreadPoolExecutor(max_workers=workers)
             original_read, original_close = response.read, response.close
             # The first bytes come from the response already opened by yt-dlp.
             # Queue subsequent slices ahead of consumption, in output order.
             prefix = min(size // 8, 512 * 1024)
             prefix_read = 0
+            sample_seconds = 0.0
             cursor = start + prefix
             scheduled = cursor
             futures = deque()
-            chunk = max(256 * 1024, min(2 * 1024 * 1024, (16 << 20) // workers, size // (workers * 3)))
-            # Bound queued payload to 32 MiB and grow only after measured gains.
+            maximum = min(8 << 20, (32 << 20) // workers)
+            initial = min(maximum, 1 << 20, max(256 << 10, size // (workers * 3)))
+            chunks = [initial] * workers
+            rates = [0.0] * workers
+            measured_at = [0.0] * workers
+            running = {}
+            # Bound queued payload to 64 MiB and grow only after measured gains.
             limit = min(4, workers)
             sample_lock = threading.Lock()
             sampled = time.monotonic()
@@ -247,30 +276,58 @@ class TransferDetailsPP(PostProcessor):
             fallback = None
             closed = False
 
-            def segment(bounds):
+            def segment(piece):
                 nonlocal delivered
-                first, last = bounds
-                req = template.copy()
-                req.headers.update({"Range": f"bytes={first}-{last}", "If-Range": validator,
-                                    "Accept-Encoding": "identity"})
-                with original_open(req) as part:
-                    if (part.status != 206 or part.headers.get(validator_name) != validator
-                            or part.headers.get("Content-Range") != f"bytes {first}-{last}/{whole}"):
-                        raise ValueError("Server declined byte range")
-                    tracked_response(part)
-                    result = bytearray()
-                    while len(result) < last-first+1:
-                        block = part.read(min(131072, last-first+1-len(result)))
-                        if not block:
-                            raise OSError("Incomplete media range")
-                        result.extend(block)
-                        with sample_lock:
-                            delivered += len(block)
-                    return result
+                started = time.monotonic()
+                result = bytearray()
+                while not closed:
+                    with sample_lock:
+                        first, last = piece.pos, piece.end - 1
+                        piece.reopen = False
+                    if first > last:
+                        break
+                    req = template.copy()
+                    req.headers.update({"Range": f"bytes={first}-{last}", "If-Range": validator,
+                                        "Accept-Encoding": "identity"})
+                    with original_open(req) as part:
+                        if (part.status != 206 or part.headers.get(validator_name) != validator
+                                or part.headers.get("Content-Encoding", "identity") != "identity"
+                                or part.headers.get("Content-Range") != f"bytes {first}-{last}/{whole}"):
+                            raise ValueError("Server declined byte range")
+                        tracked_response(part)
+                        while not closed:
+                            with sample_lock:
+                                count = min(65536, piece.end - piece.pos)
+                                if piece.reopen or not count:
+                                    break
+                            block = part.read(count)
+                            if not block:
+                                raise OSError("Incomplete media range")
+                            with sample_lock:
+                                # An in-flight read may cross the new boundary.
+                                take = min(len(block), piece.end - piece.pos)
+                                result.extend(block[:take])
+                                piece.pos += take
+                                delivered += take
+                return result, len(result) / max(.016, time.monotonic() - started)
 
             def fill_queue():
                 nonlocal scheduled, sampled, delivered, limit, baseline, hold, slow, previous_limit, step
                 now = time.monotonic()
+                for lane, stamp in enumerate(measured_at):
+                    if now - stamp > 10:
+                        rates[lane] = 0
+                        chunks[lane] = initial
+                for future, (lane, _) in list(running.items()):
+                    if not future.done():
+                        continue
+                    if future.exception() is not None:
+                        # The ordered reader resumes from the original response.
+                        return
+                    _, speed = future.result()
+                    rates[lane] = .65 * rates[lane] + .35 * speed if rates[lane] else speed
+                    measured_at[lane] = now
+                    del running[future]
                 if now - sampled >= .6:
                     with sample_lock:
                         rate = delivered / (now - sampled)
@@ -294,23 +351,61 @@ class TransferDetailsPP(PostProcessor):
                         elif limit < workers:
                             previous_limit = limit
                             limit = min(workers, limit + (step or limit))
-                active = sum(not f.done() for f in futures)
                 budget = limit - int(prefix_read < prefix)
-                while active < budget and len(futures) < 2 * workers and scheduled < start + size:
-                    end = min(scheduled + chunk, start + size)
-                    futures.append(pool.submit(segment, (scheduled, end - 1)))
-                    active += 1
+                free = set(range(workers)).difference(lane for lane, _ in running.values())
+                fastest = max(rates)
+                limited = pacer.view is not None and pacer.view.value > 0
+                with sample_lock:
+                    for lane, piece in running.values():
+                        peer = max((r for k, r in enumerate(rates)
+                                    if k != lane and now - measured_at[k] < 5), default=0)
+                        piece.sample(now, peer, limited)
+                # Insert the new future immediately after its shortened
+                # predecessor. Keep at most one extra slot for a blocked head.
+                if not limited and free and len(running) < budget and len(futures) <= 2 * workers:
+                    lane = max(free, key=rates.__getitem__)
+                    for index, donor in enumerate(futures):
+                        if donor not in running:
+                            continue
+                        piece = running[donor][1]
+                        with sample_lock:
+                            remaining = piece.end - piece.pos
+                            if (piece.split or piece.replaced or piece.slow < 1 or remaining < 384 << 10
+                                    or rates[lane] <= max(65535, 2 * piece.speed)):
+                                continue
+                            keep = max(128 << 10, int(remaining * piece.speed / (piece.speed + rates[lane])))
+                            tail = _Slice(piece.pos + keep, piece.end)
+                            piece.end, piece.split = tail.pos, True
+                        future = pool.submit(segment, tail)
+                        running[future] = lane, tail
+                        futures.insert(index + 1, future)
+                        free.remove(lane)
+                        break
+                while len(running) < budget and len(futures) < 2 * workers and scheduled < start + size:
+                    lane = max(free, key=rates.__getitem__)
+                    free.remove(lane)
+                    if rates[lane]:
+                        target = int(rates[lane] * min(1., maximum / fastest))
+                        chunks[lane] = max(128 << 10, chunks[lane] // 2,
+                                           min(target, chunks[lane] * 2))
+                    end = min(scheduled + chunks[lane], start + size)
+                    piece = _Slice(scheduled, end)
+                    future = pool.submit(segment, piece)
+                    running[future] = lane, piece
+                    futures.append(future)
                     scheduled = end
 
             def read(amount=None):
-                nonlocal cursor, fallback, prefix_read, pending
+                nonlocal cursor, fallback, prefix_read, pending, sample_seconds, sampled, baseline, previous_limit
                 if fallback:
                     return fallback(amount) if amount is not None else fallback()
                 unlimited = amount is None or amount < 0
                 if amount == 0:
                     return b""
                 if prefix_read < prefix:
+                    before = time.monotonic()
                     first = original_read(prefix - prefix_read if unlimited else min(amount, prefix - prefix_read))
+                    sample_seconds += time.monotonic() - before
                     if not first:
                         raise OSError("Incomplete initial media response")
                     prefix_read += len(first)
@@ -318,14 +413,30 @@ class TransferDetailsPP(PostProcessor):
                     if prefix_read == prefix:
                         with output_lock:
                             print(f"DMCONN {next(sequence)} {prefix} Finished {prefix}", file=sys.stderr, flush=True)
+                        baseline = prefix / max(.001, sample_seconds)
+                        if size - prefix < baseline or (pacer.view is not None and pacer.view.value > 0):
+                            # Reuse a quick or deliberately limited response.
+                            pool.shutdown(wait=False)
+                            response.read, response.close = original_read, original_close
+                            fallback = tracked_response(response).read
+                        else:
+                            sampled, previous_limit = time.monotonic(), 1
+                            fill_queue()
                     if not unlimited:
                         return first
                     return first + read()
                 target = size if unlimited else amount
                 while cursor < start + size and (not pending or unlimited):
+                    # Refill on any completion, even if an earlier range is slow.
+                    fill_queue()
+                    while not futures[0].done():
+                        done, _ = wait(running, timeout=.5, return_when=FIRST_COMPLETED)
+                        if any(f.exception() is not None for f in done):
+                            break
+                        fill_queue()
                     future = futures.popleft()
                     try:
-                        block = future.result()
+                        block, _ = future.result()
                     except Exception:
                         for queued in futures:
                             queued.cancel()
@@ -361,8 +472,6 @@ class TransferDetailsPP(PostProcessor):
                     original_close()
 
             response.read, response.close = read, close
-            # Overlap the range handshakes with consumption of the first response.
-            fill_queue()
             return response
 
         downloader.urlopen = tracked_open

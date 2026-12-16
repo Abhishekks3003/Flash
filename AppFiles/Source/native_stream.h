@@ -51,15 +51,42 @@ struct Checkpoint {
     BYTE hash[32];
     Count next=0,video=0,audio=0;
 };
+long long checkpointBytes(const wstring& path){
+    FILE* input=_wfopen(path.c_str(),L"rb");
+    if(!input)return 0;
+    Checkpoint h{};DWORD count=0;
+    bool valid=fread(&h,sizeof(h),1,input)==1 && h.audio>=0 && h.video>=0 &&
+               h.audio<=maxValue && h.video<=maxValue;
+    Count bytes=valid?h.video+h.audio:0;
+    if(valid && fread(&count,sizeof(count),1,input)==1 && count>0 && count<=64){
+        auto extra=fileSize(path)-Count(sizeof(h))-4-8LL*count;
+        if(extra>0 && extra<=(32LL<<20))bytes+=extra;
+    }
+    fclose(input);
+    return bytes;
+}
 struct Staging {
     Text base;
     Checkpoint state{};
     Handle video,audio;
+    // Small complete pieces bypass temporary files. Keep them in the same
+    // atomic checkpoint as the track positions if a pause leaves a gap.
+    std::map<int,std::vector<char>> pending;
     explicit Staging(const Text& dir):base(dir+L"\\media.native"){}
     void save(){
         video.flush();if(audio.h!=INVALID_HANDLE_VALUE)audio.flush();
         Handle tmp;
-        tmp.open(base+L".tmp",GENERIC_WRITE,OPEN_ALWAYS);tmp.truncate(0);tmp.write(&state,sizeof(state));tmp.flush();tmp.close();
+        tmp.open(base+L".tmp",GENERIC_WRITE,OPEN_ALWAYS);tmp.truncate(0);tmp.write(&state,sizeof(state));
+        DWORD count=0;
+        if(!pending.empty()){
+            count=DWORD(pending.size());tmp.write(&count,sizeof(count));
+            for(const auto& item:pending){
+                DWORD n=DWORD(item.second.size());
+                tmp.write(&item.first,sizeof(int));tmp.write(&n,sizeof(n));
+                tmp.write(item.second.data(),n);
+            }
+        }
+        tmp.flush();tmp.close();
         if(!MoveFileExW((base+L".tmp").c_str(),(base+L".state").c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
             throw std::runtime_error("Cannot save segment checkpoint.");
     }
@@ -73,6 +100,21 @@ struct Staging {
                old.video<0 || old.audio<0 || old.video>maxValue || old.audio>maxValue)
                 throw std::runtime_error("The playlist or quality changed. Use Re-download for a separate copy.");
             state=old;
+            DWORD count=0;
+            if(ReadFile(input.h,&count,4,&got,nullptr) && got==4 && count<=64){
+                Count remaining=32LL<<20;
+                for(DWORD i=0;i<count;++i){
+                    int index;DWORD n;
+                    if(!ReadFile(input.h,&index,4,&got,nullptr) || got!=4 ||
+                       !ReadFile(input.h,&n,4,&got,nullptr) || got!=4 || !n || n>remaining ||
+                       index<=state.next || index>=int(plan.video.size()+plan.audio.size()) || pending.count(index)){
+                        pending.clear();break;
+                    }
+                    auto& bytes=pending[index];bytes.resize(n);
+                    if(!ReadFile(input.h,bytes.data(),n,&got,nullptr) || got!=n){pending.clear();break;}
+                    remaining-=n;
+                }
+            }
         }
         video.open(base+L".video",GENERIC_WRITE,OPEN_ALWAYS);video.truncate(state.video);
         if(!plan.audio.empty()){
@@ -96,10 +138,11 @@ struct Staging {
     }
 };
 struct Slot {
-    std::atomic<bool> retried{false};
+    std::atomic<bool> retried{false},reopen{false};
+    engine::Pool::Health health;
     Text path;
+    std::vector<char> memory;
     int index=-1;
-    bool ready=false;
     std::atomic<Count> received{0},expected{0},network{0};
 };
 Count trackBytes(const Plan& plan){
@@ -113,33 +156,65 @@ Count trackBytes(const Plan& plan){
 void downloadPieces(Job& j,const Plan& plan,Staging& files){
     auto& saved=files.state;
     const int videos=plan.video.size(),count=videos+int(plan.audio.size());
-    const int lanes=std::min(engine::ceiling(),count-int(saved.next));
+    const int lanes=std::min(engine::fairLimit(engine::ceiling()),count-int(saved.next));
     const Count total=trackBytes(plan);
     j.resumable.store(1);
     if(!lanes)return;
     Slot slots[engine::maxParallel];
+    // Reuse spill paths only after ordered append. Bound memory per job.
+    const int capacity=lanes+std::min(lanes,8);
+    std::map<int,Count> ready;
+    Count buffered=0;
+    const DWORD memoryLimit=std::min<DWORD>(4<<20,(64<<20)/capacity);
+    std::map<int,std::vector<char>> memory;
+    memory.swap(files.pending);
+    for(auto& item:memory){
+        ready[item.first]=item.second.size();
+        buffered+=item.second.size();
+    }
+    auto piecePath=[&](int index){return files.base+L".slot"+num(index%capacity);};
     engine::Window window(lanes);
     engine::Pool pool(lanes);
     Reader reader{j.referrer,[&]{return pool.stop.load() || j.stop.load();}};
     auto start=[&](int k,int index){
-        Slot& s=slots[k];s.index=index;s.ready=false;s.received=0;s.expected=0;
-        s.path=files.base+L".slot"+num(k);
+        Slot& s=slots[k];s.index=index;s.received=0;s.expected=0;
+        s.health.reset();s.reopen=false;
+        s.path=piecePath(index);
         pool.submit(k,[&,k,index](HINTERNET http){
             const auto& piece=index<videos?plan.video[index]:plan.audio[index-videos];
             auto& slot=slots[k];
+            std::unique_ptr<engine::Session> replacement;
+            struct ReplacePiece {};
             for(int attempt=0;;++attempt){
                 reader.checkStop();slot.received=0;
-                Handle temp;temp.open(slot.path,GENERIC_WRITE,OPEN_ALWAYS);temp.truncate(0);
+                Handle temp;
+                slot.memory.clear();
                 try{
                     reader.get(http,piece,1024LL*1024*1024,[&](const char* b,DWORD n,Count size){
-                        slot.expected=size;temp.write(b,n);slot.received+=n;slot.network+=n;j.pace(n);
+                        slot.expected=size;
+                        if(size>0 && size<=memoryLimit){
+                            if(slot.memory.empty())slot.memory.reserve(size_t(size));
+                            slot.memory.insert(slot.memory.end(),b,b+n);
+                        }else{
+                            if(temp.h==INVALID_HANDLE_VALUE){
+                                temp.open(slot.path,GENERIC_WRITE,OPEN_ALWAYS);temp.truncate(0);
+                            }
+                            temp.write(b,n);
+                        }
+                        slot.received+=n;slot.network+=n;j.pace(n);
+                        // A media piece may have no byte validator. Retry
+                        // only the current staging file, never splice it.
+                        if(slot.reopen.exchange(false) && !j.rate.load() && size>0 &&
+                           slot.received.load()*2<size)throw ReplacePiece{};
                     });
                     break;
+                }catch(const ReplacePiece&){
+                    replacement.reset(new engine::Session);http=replacement->h;--attempt;
                 }catch(const SourceUnavailable&){throw;}
-                catch(const TransientTransfer&){
-                    if(attempt>=4)throw;
+                catch(const TransientTransfer& error){
+                    if(attempt>=4 || error.retryAfter>120)throw;
                     slot.retried=true;
-                    for(int i=0;i<(5<<attempt);++i){reader.checkStop();Sleep(100);}
+                    for(unsigned i=0;i<std::max(5u<<attempt,error.retryAfter*10);++i){reader.checkStop();Sleep(100);}
                 }
             }
         });
@@ -148,24 +223,31 @@ void downloadPieces(Job& j,const Plan& plan,Staging& files){
     DWORD last=GetTickCount()-250,checkpoint=GetTickCount();
     try{
         auto refill=[&]{
-            int active=0;
-            for(int k=0;k<lanes;++k)active+=pool.busy(k);
-            for(int k=0;k<lanes && active<window.limit && next<count;++k)
-                if(slots[k].index<0){start(k,next++);++active;}
+            next=std::max(next,int(saved.next));
+            while(next<count && next-saved.next<capacity && (next==saved.next || buffered<32LL*1024*1024)){
+                if(ready.count(next)){++next;continue;}
+                int worker=pool.nextWorker(window.limit);
+                if(worker<0)break;
+                start(worker,next++);
+            }
         };
         refill();
         while(saved.next<count){
             reader.checkStop();
             DWORD now=GetTickCount();
             if(now-last>=200){
-                Count network=0,received=saved.video+saved.audio;
+                Count network=0,received=saved.video+saved.audio+buffered;
                 bool retry=false;
                 for(int k=0;k<lanes;++k){
                     auto& s=slots[k];network+=s.network.load();
                     retry|=s.retried.exchange(false);
                     if(s.index<0)continue;
                     Count n=s.received.load();received+=n;
-                    updateConnection(j,k+1,n,s.ready?L"Finished":n?L"Receiving":L"Connecting",s.expected?s.expected.load():-1);
+                    if(pool.needsRecovery(s.health,k,n,now,j.rate.load()!=0)
+                       && n*2<s.expected.load()){
+                        s.health.replaced=true;s.reopen=true;
+                    }
+                    updateConnection(j,k+1,n,n?L"Receiving":L"Connecting",s.expected?s.expected.load():-1);
                 }
                 // Only measured bytes are shown. Fragment sizes are often variable.
                 if(!reportMetrics(j,received,total,network,false,false,int(saved.next),count))throw Cancelled{};
@@ -175,25 +257,43 @@ void downloadPieces(Job& j,const Plan& plan,Staging& files){
             }
             int k=pool.wait(90);
             if(k<0)continue;
-            slots[k].ready=true;
-            for(;;){
-                int commit=-1;
-                for(int i=0;i<lanes;++i)if(slots[i].ready && slots[i].index==saved.next)commit=i;
-                if(commit<0)break;
-                auto& s=slots[commit];
-                files.append(s.path,s.index>=videos);
-                s.index=-1;s.ready=false;
-                updateConnection(j,commit+1,s.received,L"Finished",s.received);
+            auto& completed=slots[k];
+            Count bytes=completed.received.load();
+            pool.record(k,bytes);
+            if(!completed.memory.empty())memory[completed.index].swap(completed.memory);
+            ready.emplace(completed.index,bytes);
+            buffered+=bytes;
+            completed.index=-1;
+            updateConnection(j,k+1,bytes,L"Finished",bytes);
+            while(!ready.empty() && ready.begin()->first==saved.next){
+                int index=ready.begin()->first;
+                auto inRam=memory.find(index);
+                if(inRam==memory.end())files.append(piecePath(index),index>=videos);
+                else{
+                    const auto& data=inRam->second;
+                    bool audio=index>=videos;
+                    (audio?files.audio:files.video).write(data.data(),DWORD(data.size()));
+                    (audio?saved.audio:saved.video)+=data.size();
+                    ++saved.next;memory.erase(inRam);
+                }
+                buffered-=ready.begin()->second;
+                ready.erase(ready.begin());
             }
             refill();
             if(now-checkpoint>=3000){files.save();checkpoint=now;}
         }
     }catch(...){
         pool.shutdown();
-        // Only fully appended segments are committed to the checkpoint.
+        // Incomplete pieces have no validator. Reuse only whole pieces
+        // bound to the same track digest, never a partially read fragment.
+        Count cached=0;
+        for(auto& entry:memory)if(entry.first>saved.next && cached+Count(entry.second.size())<=(32LL<<20)){
+            cached+=entry.second.size();
+            files.pending[entry.first].swap(entry.second);
+        }
         Count network=0;
         for(int k=0;k<lanes;++k)network+=slots[k].network.load();
-        reportMetrics(j,saved.video+saved.audio,total,network,false,false,int(saved.next),count,true);
+        reportMetrics(j,saved.video+saved.audio+cached,total,network,false,false,int(saved.next),count,true);
         files.save();
         if(j.stop.load())throw Cancelled{};
         throw;
@@ -201,11 +301,7 @@ void downloadPieces(Job& j,const Plan& plan,Staging& files){
     files.save();
 }
 Text ffmpegPath(){
-    wchar_t paths[32768]={},exe[MAX_PATH]={};
-    DWORD n=GetEnvironmentVariableW(L"PATH",paths,32768);
-    if(!n || n>=32768)return {};
-    n=SearchPathW(paths,L"ffmpeg.exe",nullptr,MAX_PATH,exe,nullptr);
-    return n && n<MAX_PATH?exe:L"";
+    return mediaTool(L"ffmpeg.exe");
 }
 void mux(Job& j,const Text& exe,Staging& files,bool audio){
     files.video.close();files.audio.close();
@@ -330,9 +426,9 @@ bool download(Job& j,DownloadResult& outcome){
         Plan plan;
         for(int retry=0;;++retry){
             try{plan=parse(j.url,reader,j.resolution);break;}
-            catch(const TransientTransfer&){
-                if(retry>=4)throw;
-                for(int i=0;i<(10<<retry);++i){reader.checkStop();Sleep(100);}
+            catch(const TransientTransfer& error){
+                if(retry>=4 || error.retryAfter>120)throw;
+                for(unsigned i=0;i<std::max(10u<<retry,error.retryAfter*10);++i){reader.checkStop();Sleep(100);}
             }
         }
         reader.checkStop();require(!plan.video.empty());

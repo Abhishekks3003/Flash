@@ -1,0 +1,38 @@
+Flash Download Manager   |   Windows 10/11 x64
+
+1. Use Extract All and keep the entire Flash folder together in a permanent
+   location on a local drive. Use a short path, for example C:\Users\You\Flash.
+2. Open DownloadManager.exe. To download a direct link, click Add URL.
+   This package includes the video tools. No Python or compiler is required.
+3. Closing the main window leaves Flash running. Use the tray menu to exit.
+   Exit the old copy before opening an updated one.
+
+Browser integration is optional
+
+1. In Flash click the three dots (...) and choose Browser setup.
+   Confirm to register this folder for the current Windows user.
+2. In your browser, open the matching page
+   Brave    brave://extensions
+   Chrome   chrome://extensions
+   Edge     edge://extensions
+3. Enable Developer mode, click Load unpacked and choose the extension folder
+   inside Flash. It contains manifest.json. Refresh open tabs.
+   This extension can read web pages and download requests and send links
+   to Flash. Only install it if you trust the source.
+4. If you move Flash, repeat setup and reload the extension from its new path.
+   To disconnect, choose (...) > Help > Disconnect browsers, then remove
+   the extension from your browser before deleting Flash.
+
+This test build is unsigned. If Windows blocks it, keep security enabled and
+request a signed build. A checksum verifies a copy, not publisher identity.
+Download only content you have permission to save. Some sites restrict access.
+User history and settings live under %LOCALAPPDATA%\DownloadManager.
+
+Components
+Node.js and FFmpeg notices and build information are in AppFiles\licenses.
+FFmpeg distribution and source information
+https://www.gyan.dev/ffmpeg/builds/
+https://github.com/FFmpeg/FFmpeg/commit/140fd653ae
+yt-dlp and bundled dependencies
+https://github.com/yt-dlp/yt-dlp
+See AppFiles\media-runtime\_internal\THIRD_PARTY_LICENSES.txt.
