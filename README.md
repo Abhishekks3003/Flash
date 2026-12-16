@@ -1,77 +1,118 @@
 <p align="center">
-  <img src="extension/icons/flash-128.png" width="88" height="88" alt="Flash lightning bolt">
-</p>
-
-<h1 align="center">Flash Download Manager</h1>
-
-<p align="center">
-  A Windows download manager for files and video, with a native C++ transfer engine and a Chromium extension.
+  <img src="docs/screenshots/flash.png" width="100%" alt="Flash Download Manager">
 </p>
 
 <p align="center">
-  <a href="https://github.com/Abhishekks3003/Flash/releases/download/build-3/Flash-Windows-x64.zip"><strong>Download Build 3 for Windows x64 (ZIP)</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/Abhishekks3003/Flash/releases/download/build-3/Flash-Windows-x64.zip.sha256">SHA-256</a>
-  &nbsp; · &nbsp; <a href="#quick-start">Quick start</a>
-  &nbsp; · &nbsp; <a href="#browser-integration">Browser setup</a>
-  &nbsp; · &nbsp; <a href="AppFiles/Source/TODO.md">Roadmap</a>
+  Download files and videos on Windows. Pause a transfer, pick up where you left off, or schedule a whole batch for tonight.
 </p>
+
+<h2 align="center"><a href="https://github.com/Abhishekks3003/Flash/releases/download/build-3/Flash-Windows-x64.zip">Download Flash for Windows x64 ↓</a></h2>
 
 <p align="center">
-  <img src="docs/screenshots/quality.png" height="280" alt="Flash video quality menu showing player resolutions while download availability is checked">
-  &nbsp;
-  <img src="docs/screenshots/transfer.png" height="280" alt="Flash dark mode showing a paused 1080p download at 20 percent with Resume and Show details controls">
+  Windows 10 &amp; 11 · Portable ZIP · 126 MB ·
+  <a href="https://github.com/Abhishekks3003/Flash/releases/tag/build-3">Build 3</a> ·
+  <a href="https://github.com/Abhishekks3003/Flash/releases/download/build-3/Flash-Windows-x64.zip.sha256">SHA-256</a>
 </p>
 
-## Quick start
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/downloads-dark.svg">
+  <img src="docs/screenshots/downloads-light.svg" width="100%" alt="Flash Downloads dashboard with two active transfers, one paused archive and a PDF waiting in the manual queue.">
+</picture>
 
-1. Download **Flash-Windows-x64.zip** from [Build 3](https://github.com/Abhishekks3003/Flash/releases/tag/build-3) for Windows 10 or 11 x64. Exit any older copy from the tray. Extract the entire ZIP to a permanent folder. Keep `DownloadManager.exe`, `AppFiles` and `extension` together.
-2. Run **DownloadManager.exe**. Choose **Add URL** and paste a direct file link.
-3. Pick a destination and choose **Start download**. Use **Show details** to inspect individual connections.
+<p align="center"><sub>Dashboard preview with sample downloads · <a href="docs/screenshots/downloads-light.svg">Light</a> / <a href="docs/screenshots/downloads-dark.svg">Dark</a></sub></p>
 
-Closing the main window sends Flash to the system tray. Use the tray menu to exit. After restarting Flash, select an interrupted download and choose **Resume**.
+## Get started
 
-The portable release bundles Node.js, FFmpeg, FFprobe and yt-dlp. GitHub's automatic source archives omit several of these tools. Flash and its browser bridge are unsigned. Windows Smart App Control may block them. Keep security protections enabled.
+1. Download **Flash-Windows-x64.zip** from the link above. Choose **Extract All** and keep `DownloadManager.exe`, `AppFiles` and `extension` together in a permanent folder.
+2. Open **DownloadManager.exe** and select **Add URL**.
+3. Paste a direct file link, choose where to save it and select **Start download**.
 
-## What you can do
+The portable ZIP includes yt-dlp, Node.js, FFmpeg and FFprobe. If you see several files on GitHub, the **Source code** archives are for developers. The tiny `.sha256` file lets you verify the ZIP.
 
-| Feature | How it works |
+> [!IMPORTANT]
+> Flash and its browser bridge are unsigned. Windows Smart App Control may block them. Keep security protections enabled if that happens.
+
+## Manage your downloads
+
+| When you want to… | In Flash |
 | --- | --- |
-| Adaptive transfers | Flash measures throughput and retries, adds parallel requests when speed improves and backs off when the extra work stops helping. |
-| Bandwidth control | Run up to 10 downloads at once. Set a speed limit per file, choose High, Normal or Low priority, or let Auto prioritize files close to completion. |
-| Pause and recovery | Keep partial data on pause. Flash retries temporary network failures and checks the source before resuming supported transfers. |
-| Video capture | Drag or dismiss the **Download video** button on supported players. Select a resolution and check the file size when available. |
-| Batch downloads | Choose **… → Batch download** to add multiple links, skip duplicates and set a destination. Right-click a batch member to pause or resume its group. |
-| Scheduled downloads | Choose days and a time window for the Manual queue, including overnight windows. Keep Flash running in the tray for the schedule to run. |
-| Library management | Search, filter by status, select multiple entries, move or rename a file, open its folder or re-download it. Switch between light and dark themes. |
-| Expiring links | When a supported link expires, Flash can look up the same file or video quality again using its original page. Use **Refresh link** if it needs help. |
+| Download several files at once | Run up to **10 downloads** at a time. Filter by status or file type to find a transfer. |
+| Finish one file first | Right-click the file and set **Priority → High**. Choose **Auto** to favor transfers close to completion. |
+| Leave bandwidth for a call | Open the transfer's **Speed limit** tab and enter the maximum rate in KiB/s. |
+| Stop and continue later | Choose **Pause** to keep partial data. After restarting Flash, choose **Resume**. Resuming from the same byte depends on the server. |
+| Check a slow transfer | Open **Show details**. Flash adjusts parallel requests as speeds change and can reassign unfinished ranges to faster connections. |
+| Recover an expired link | Use **Refresh link** to help Flash find a fresh address for the same file or video quality. |
 
-### Connection settings
+## Schedule an overnight batch
 
-Open **Downloads → Settings → Maximum connections per download**. Leave **Auto** selected or choose a ceiling of **1, 2, 4, 8, 16 or 32**. Changes apply on start or resume.
+Choose **… → Batch download**, paste one link per line and select a destination. Leave **Skip links already in Downloads** checked to avoid duplicates. Choose **Add to manual queue**.
 
-Eligible native transfers start with up to four workers. Auto can scale to 32 on large files. Smaller files, competing downloads, server range support and media format can lower that limit. A worker handles a request, and several requests can share one HTTP/2 connection.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/schedule-dark.svg">
+  <img src="docs/screenshots/schedule-light.svg" width="100%" alt="Example batch and scheduler dialogs. Three links are queued for 23:00 to 06:00, Monday through Friday.">
+</picture>
 
-## Browser integration
+In **… → Scheduler**, enable the manual queue and choose your days and times. In this example, Flash starts at 23:00 on weeknights and returns unfinished files to the queue at 06:00 the next morning. Files you pause yourself stay paused.
 
-The optional extension can hand eligible browser downloads to Flash and display a movable quality picker on supported videos.
+Keep the PC awake and Flash running. Closing the main window leaves Flash in the system tray. To pause or resume an entire batch, right-click any file in it.
 
-1. In Flash choose **… → Browser setup**. Confirm to connect this copy of Flash to your browsers for the current Windows user. To disconnect it later, choose **… → Help → Disconnect browsers** and remove the extension from your browser.
-2. Open `brave://extensions`, `chrome://extensions` or `edge://extensions`.
-3. Enable **Developer mode**, choose **Load unpacked** and select the extracted **extension** folder.
-4. Refresh any open video tabs. On a supported player, use **Download video** to choose a quality and save location.
+## Connect your browser
 
-The extension requests access to HTTP and HTTPS pages, network request metadata, downloads, storage and native messaging. Incognito downloads stay in the browser. Flash stores download history under `%LOCALAPPDATA%\DownloadManager`. Keep history files private because source links can contain temporary access tokens.
+The optional extension can send eligible file downloads to Flash. On supported video players, use the movable **Download video** button to choose a resolution and see the estimated size when available.
 
-### Troubleshooting
+1. In Flash, choose **… → Browser setup** and confirm the connection for your Windows account.
+2. Open `brave://extensions`, `chrome://extensions` or `edge://extensions` in your browser.
+3. Enable **Developer mode**, choose **Load unpacked** and select the extracted **extension** folder containing `manifest.json`.
+4. Refresh open tabs. Download only content you have permission to save.
 
-| Symptom | What to check |
-| --- | --- |
-| The desktop dialog does not open | If you moved the folder, repeat Browser setup, load the extension from the new folder and refresh the page. |
-| A resolution says **Unverified** | The player advertised that quality. Flash is still checking whether a matching stream is downloadable. Availability varies by site and session. |
-| A video needs an external tool | Check that the portable ZIP was fully extracted. Source builds can use Node.js, FFmpeg and FFprobe on PATH. |
-| A file uses one connection | The server may lack reliable byte-range support. A single request can also be enough to fill the available bandwidth. |
+<details>
+<summary><strong>Browser permissions, privacy and removal</strong></summary>
 
-## Development
+The extension can access HTTP and HTTPS pages, network request metadata, downloads, storage and native messaging. Incognito downloads stay in the browser. Flash stores history under `%LOCALAPPDATA%\DownloadManager`. Keep these files private because links can contain temporary access tokens.
+
+To disconnect, choose **… → Help → Disconnect browsers** in Flash, then remove the extension from your browser.
+
+</details>
+
+## Common questions
+
+<details>
+<summary><strong>How do I update Flash or move it to another folder?</strong></summary>
+
+Exit the old copy from the tray, extract the new ZIP into its own folder and open the new copy. Repeat **Browser setup** and load the extension from the new folder. Refresh any open video tabs.
+
+</details>
+
+<details>
+<summary><strong>Why does a quality say Unverified?</strong></summary>
+
+The player lists that resolution, but Flash has yet to confirm a matching downloadable stream. Available formats depend on the site and your session.
+
+</details>
+
+<details>
+<summary><strong>Why is Flash using only one connection?</strong></summary>
+
+One request may already fill the available bandwidth. Some servers also lack reliable byte-range support. In **Settings → Maximum connections per download**, choose **Auto** or a ceiling of 1, 2, 4, 8, 16 or 32. Changes apply on start or resume. Multiple requests can share a single HTTP/2 connection.
+
+</details>
+
+<details>
+<summary><strong>How do I check the ZIP?</strong></summary>
+
+In PowerShell, open the folder containing the ZIP and run
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\Flash-Windows-x64.zip
+```
+
+Compare the result with the [Build 3 checksum](https://github.com/Abhishekks3003/Flash/releases/download/build-3/Flash-Windows-x64.zip.sha256). A match confirms that your copy matches the release file. It does not verify the publisher's identity.
+
+</details>
+
+<details>
+<summary><strong>Build Flash from source and run the tests</strong></summary>
+
 
 The [Windows client](AppFiles/Source/gui.cpp) uses Win32 and WinINet. The [range engine](AppFiles/Source/range_engine.h) handles direct files. The [stream engine](AppFiles/Source/native_stream.h) handles supported HLS and DASH playlists, including native merging of compatible fragmented MP4 AVC and AAC tracks.
 
@@ -97,3 +138,5 @@ python AppFiles/Tests/portable_check.py
 ```
 
 The suite uses local fixtures for range requests, restart recovery, media playback checks, link refresh and quality selection. Live site compatibility and network performance vary. See the [test backlog and planned improvements](AppFiles/Source/TODO.md).
+
+</details>
