@@ -61,12 +61,106 @@ struct Request {
         return HttpQueryInfoW(h,HTTP_QUERY_CUSTOM,b,&n,nullptr)?Text(b,n/sizeof(wchar_t)):L"";
     }
 };
+// Only playlist responses can populate this transfer-local store. No access
+// to the browser or WinINet cookie jar. Freeze it before parallel reads.
+struct PlaylistCookies {
+    struct Cookie {
+        Text origin,path,name,value;
+        long long expires=0;
+    };
+    std::vector<Cookie> entries;
+    static long long now(){
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        return ((static_cast<long long>(ft.dwHighDateTime)<<32)+ft.dwLowDateTime)/10000000;
+    }
+    static Text originOf(const Text& url){
+        return lowerCase(url.substr(0,url.find_first_of(L"/?#",url.find(L"://")+3)));
+    }
+    static Text pathOf(const Text& url){
+        auto start=url.find_first_of(L"/?#",url.find(L"://")+3);
+        if(start==Text::npos || url[start]!=L'/')return L"/";
+        return url.substr(start,url.find_first_of(L"?#",start)-start);
+    }
+    void accept(const Text& url,const Text& field){
+        if(field.empty() || field.size()>4096 || field.find_first_of(L"\r\n")!=Text::npos)return;
+        std::wistringstream input(field);
+        Text part;
+        std::getline(input,part,L';');
+        auto equal=part.find(L'=');
+        if(!equal || equal==Text::npos)return;
+        Cookie c;
+        c.name=part.substr(0,equal);
+        c.value=part.substr(equal+1);
+        if(c.name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_|\x60~")!=Text::npos ||
+           std::any_of(c.value.begin(),c.value.end(),[](wchar_t ch){return ch<33 || ch>126;}))return;
+        c.origin=originOf(url);
+        const auto path=pathOf(url);
+        c.path=path.substr(0,std::max<size_t>(1,path.rfind(L'/')));
+        auto host=c.origin.substr(c.origin.find(L"://")+3);
+        host=host.substr(0,host.find(L':'));
+        long long deadline=0;
+        while(std::getline(input,part,L';')){
+            auto sep=part.find(L'=');
+            auto key=lowerCase(trim(part.substr(0,sep)));
+            auto value=sep==Text::npos?Text():trim(part.substr(sep+1));
+            if(key==L"secure" && url.find(L"https://")!=0)return;
+            if(key==L"path" && value.find(L'/')==0)c.path=value;
+            if(key==L"domain"){
+                if(value.find(L'.')==0)value.erase(0,1);
+                if(lowerCase(value)!=host)return;
+            }
+            if(key==L"max-age" && !value.empty()){
+                if(value[0]==L'-')deadline=1;
+                else if(value.size()<=10 && value.find_first_not_of(L"0123456789")==Text::npos)
+                    deadline=now()+wcstoll(value.c_str(),nullptr,10);
+            }
+            if(key==L"expires"){
+                SYSTEMTIME date{};FILETIME ft{};
+                std::string stamp(value.begin(),value.end());
+                if(InternetTimeToSystemTime(stamp.c_str(),&date,0) && SystemTimeToFileTime(&date,&ft))
+                    c.expires=((static_cast<long long>(ft.dwHighDateTime)<<32)+ft.dwLowDateTime)/10000000;
+            }
+        }
+        if(deadline)c.expires=deadline;
+        entries.erase(std::remove_if(entries.begin(),entries.end(),[&](const Cookie& old){
+            return old.origin==c.origin && old.path==c.path && old.name==c.name;
+        }),entries.end());
+        if(!c.value.empty() && (!c.expires || c.expires>now()) && entries.size()<32)
+            entries.push_back(std::move(c));
+    }
+    void read(HINTERNET request,const Text& url){
+        for(DWORD index=0;index<32;){
+            wchar_t field[4097];
+            DWORD bytes=sizeof(field),previous=index;
+            if(!HttpQueryInfoW(request,HTTP_QUERY_SET_COOKIE,field,&bytes,&index))break;
+            accept(url,Text(field,bytes/sizeof(wchar_t)));
+            if(previous==index)break;
+        }
+    }
+    Text header(const Text& url)const{
+        if(entries.empty())return {};
+        auto origin=originOf(url),path=pathOf(url);
+        Text result;
+        for(const auto& c:entries){
+            if(c.origin!=origin || (c.expires && c.expires<=now()))continue;
+            if(path.compare(0,c.path.size(),c.path)!=0 ||
+               (path.size()>c.path.size() && c.path.back()!=L'/' && path[c.path.size()]!=L'/'))continue;
+            result+=result.empty()?L"Cookie: ":L"; ";
+            result+=c.name+L"="+c.value;
+        }
+        if(!result.empty())result+=L"\r\n";
+        return result;
+    }
+};
 struct Reader {
     Text ref;
     std::function<bool()> stop;
+    std::shared_ptr<PlaylistCookies> cookies=std::make_shared<PlaylistCookies>();
     void checkStop()const{if(stop && stop())throw Cancelled{};}
     Text get(HINTERNET session,const Piece& p,Count maxBytes,
-             const std::function<void(const char*,DWORD,Count)>& consume)const{
+             const std::function<void(const char*,DWORD,Count)>& consume,
+             const char* stage=nullptr)const{
         checkStop();require(validStreamUrl(p.url));
         Text headers=L"Accept-Encoding: identity\r\n";
         if(!ref.empty() && validReferrer(ref) && !(ref.find(L"https://")==0 && p.url.find(L"http://")==0))
@@ -77,16 +171,31 @@ struct Reader {
             headers+=L"Range: bytes="+bounds+L"\r\n";
         }
         Request r;
-        r.h=InternetOpenUrlW(session,p.url.c_str(),headers.c_str(),headers.size(),INTERNET_FLAG_KEEP_CONNECTION|INTERNET_FLAG_RELOAD|
-            INTERNET_FLAG_NO_CACHE_WRITE|INTERNET_FLAG_NO_UI|INTERNET_FLAG_NO_AUTH|INTERNET_FLAG_NO_COOKIES,0);
-        DWORD code=0,len=sizeof(code);
-        if(!r.h || !HttpQueryInfoW(r.h,HTTP_QUERY_STATUS_CODE|HTTP_QUERY_FLAG_NUMBER,&code,&len,nullptr))
-            throw TransientTransfer("Stream connection failed.");
+        Text url=p.url;
+        DWORD code=0;
+        for(int redirects=0;;++redirects){
+            checkStop();
+            auto requestHeaders=headers+cookies->header(url);
+            r.h=InternetOpenUrlW(session,url.c_str(),requestHeaders.c_str(),requestHeaders.size(),
+                INTERNET_FLAG_KEEP_CONNECTION|INTERNET_FLAG_RELOAD|INTERNET_FLAG_NO_AUTO_REDIRECT|
+                INTERNET_FLAG_NO_CACHE_WRITE|INTERNET_FLAG_NO_UI|INTERNET_FLAG_NO_AUTH|INTERNET_FLAG_NO_COOKIES,0);
+            DWORD len=sizeof(code);
+            if(!r.h || !HttpQueryInfoW(r.h,HTTP_QUERY_STATUS_CODE|HTTP_QUERY_FLAG_NUMBER,&code,&len,nullptr))
+                throw TransientTransfer("Stream connection failed.");
+            bool redirect=code==301 || code==302 || code==303 || code==307 || code==308;
+            if(stage && (redirect || code==200))cookies->read(r.h,url);
+            if(!redirect)break;
+            wchar_t location[12001];DWORD bytes=sizeof(location);
+            if(redirects>=8 || !HttpQueryInfoW(r.h,HTTP_QUERY_LOCATION,location,&bytes,nullptr) || !bytes)
+                throw SourceUnavailable("Playlist redirect failed. Refresh the link.");
+            url=resolve(url,Text(location,bytes/sizeof(wchar_t)));
+            InternetCloseHandle(r.h);r.h=nullptr;
+        }
         if(code==429 || code==503)
             throw TransientTransfer("Stream rate limited or busy. Try again later.",engine::retrySeconds(r.h));
         if(code==408 || code==500 || code==502 || code==504)throw TransientTransfer("Stream temporarily unavailable.");
         if(code==401 || code==403 || code==404 || code==410)
-            throw SourceUnavailable("Stream unavailable. Reopen the source to refresh its link.");
+            throw SourceUnavailable(std::string(stage?stage:"Media segment")+" (HTTP "+std::to_string(code)+"). Refresh the link.");
         if(p.resourceSize){
             require(code==206 && r.header(L"Content-Range")==L"bytes "+bounds+L"/"+num(p.resourceSize));
             auto mime=lowerCase(r.header(L"Content-Type"));
@@ -111,9 +220,9 @@ struct Reader {
         if(!done || (expected && done!=expected))throw TransientTransfer("Incomplete stream response.");
         return finalUrl;
     }
-    Text manifest(HINTERNET session,Text& url)const{
+    Text manifest(HINTERNET session,Text& url,const char* stage="Main playlist")const{
         std::string data;
-        url=get(session,{url},4*1024*1024,[&](const char* b,DWORD n,Count){data.append(b,n);});
+        url=get(session,{url},4*1024*1024,[&](const char* b,DWORD n,Count){data.append(b,n);},stage);
         int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,data.data(),data.size(),nullptr,0);
         require(n>0);Text s(n,0);MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,data.data(),data.size(),&s[0],n);
         require(s.find(L'\0')==Text::npos);
@@ -212,13 +321,13 @@ void hls(const Reader& reader,HINTERNET session,const Text& base,const Text& bod
     }
     if(probe)return;
     require(best.chosen);
-    auto video=reader.manifest(session,url);
+    auto video=reader.manifest(session,url,"Video playlist");
     playlist(url,video,plan.video);
     if(!group.empty()){
         require(audio.count(group));
         if(!audio[group].empty()){
             auto audioUrl=resolve(base,audio[group]);
-            auto text=reader.manifest(session,audioUrl);
+            auto text=reader.manifest(session,audioUrl,"Audio playlist");
             playlist(audioUrl,text,plan.audio);
         }
     }

@@ -28,6 +28,19 @@ int main(){
             return 0;
         }
         if(mode==L"rules"){
+            adaptive::PlaylistCookies session;
+            const wstring playlist=L"https://cdn.example/video/master.m3u8";
+            session.accept(playlist,L"track=ok; Secure; Path=/video; Domain=.cdn.example");
+            assert(session.header(L"https://cdn.example/video/720.m3u8")==L"Cookie: track=ok\r\n");
+            assert(session.header(L"https://other.example/video/720.m3u8").empty());
+            assert(session.header(L"https://cdn.example:8443/video/720.m3u8").empty());
+            assert(session.header(L"http://cdn.example/video/720.m3u8").empty());
+            assert(session.header(L"https://cdn.example/videos/seg.ts").empty());
+            assert(adaptive::PlaylistCookies{}.header(playlist).empty());
+            session.accept(playlist,L"track=gone; Path=/video; Max-Age=0");
+            assert(session.header(playlist).empty());
+            session.accept(playlist,L"track=old; Expires=Wed, 21 Oct 2015 07:28:00 GMT");
+            assert(session.header(playlist).empty());
             Job j;j.total=512LL<<20;j.state=State::paused;
             assert(choosePriority(j,true)==0 && choosePriority(j,false)==1);
             j.received=j.total-1024;assert(choosePriority(j,true)==2);

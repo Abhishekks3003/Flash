@@ -12,12 +12,25 @@ from pathlib import Path
 driver = Path(sys.argv[1]).resolve()
 payload = bytes(range(256))*32768
 seen = []
+session_headers = []
 class Local(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def do_GET(self):
         url=self.path
         r=self.headers.get('Range','')
         seen.append((url,r,self.headers.get('If-Range')))
+        if url.startswith('/sports/'):
+            cookies = set(self.headers.get('Cookie', '').split('; ')) - {''}
+            session_headers.append((url,cookies))
+            if url.startswith('/sports/full') and cookies != {'stream=clip','policy=abc=='}:
+                self.send_error(403)
+                return
+        if url=='/sports/start.m3u8':
+            self.send_response(302)
+            self.send_header('Location','master.m3u8?start=10')
+            self.send_header('Set-Cookie','stream=old; Path=/sports/')
+            self.end_headers()
+            return
         if url=='/clip.mp4?oe=1':
             self.send_error(403)
             return
@@ -62,6 +75,13 @@ class Local(BaseHTTPRequestHandler):
             self.send_header('Content-Range',f'bytes {start}-{end}/{total}')
             data=data[start:end+1]
         else:self.send_response(200)
+        if url=='/sports/master.m3u8?start=10':
+            self.send_header('Set-Cookie','stream=clip; Path=/sports/; HttpOnly; Max-Age=600')
+            self.send_header('Set-Cookie','policy=abc==; Domain=.127.0.0.1; Path=/sports')
+            self.send_header('Set-Cookie','expired=bad; Path=/; Max-Age=0')
+            self.send_header('Set-Cookie','private=bad; Path=/other/')
+            self.send_header('Set-Cookie','secure=bad; Secure; Path=/')
+            self.send_header('Set-Cookie','invalid=bad; Domain=elsewhere.example; Path=/')
         self.send_header('ETag','"different"' if url=='/changed' and not first else '"v1"')
         self.send_header('Content-Length',str(len(data)))
         self.end_headers()
@@ -130,7 +150,11 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(('127.0.0.1',0
         run('ffmpeg','-v','error','-f','lavfi','-i','color=size=1920x1080:rate=10',
             '-t','2','-c:v','libx264','-preset','ultrafast','-g','10','-hls_time','1',
             '-hls_playlist_type','vod','full.m3u8')
-        run(driver,'media',base+'sports/master.m3u8?start=10','sports.mp4','1080')
+        run(driver,'media',base+'sports/full.m3u8','denied.mp4',ok=False)
+        run(driver,'media',base+'sports/start.m3u8','sports.mp4','1080')
+        assert session_headers[1:3]==[('/sports/start.m3u8',set()),('/sports/master.m3u8?start=10',{'stream=old'})]
+        assert len(session_headers)==6 and all(c=={'stream=clip','policy=abc=='} for _,c in session_headers[3:])
+        print('PASS HLS redirect, playlist session, cookie scope, expiry and parallel segment requests',flush=True)
         stream=probe('sports.mp4')[0]
         assert (stream['width'],stream['height'])==(1920,1080)
         assert abs(float(stream['duration'])-2)<0.01

@@ -153,7 +153,7 @@ Count trackBytes(const Plan& plan){
     }
     return sum;
 }
-void downloadPieces(Job& j,const Plan& plan,Staging& files){
+void downloadPieces(Job& j,const Plan& plan,Staging& files,const Reader& session){
     auto& saved=files.state;
     const int videos=plan.video.size(),count=videos+int(plan.audio.size());
     const int lanes=std::min(engine::fairLimit(engine::ceiling()),count-int(saved.next));
@@ -175,7 +175,7 @@ void downloadPieces(Job& j,const Plan& plan,Staging& files){
     auto piecePath=[&](int index){return files.base+L".slot"+num(index%capacity);};
     engine::Window window(lanes);
     engine::Pool pool(lanes);
-    Reader reader{j.referrer,[&]{return pool.stop.load() || j.stop.load();}};
+    Reader reader{j.referrer,[&]{return pool.stop.load() || j.stop.load();},session.cookies};
     auto start=[&](int k,int index){
         Slot& s=slots[k];s.index=index;s.received=0;s.expected=0;
         s.health.reset();s.reopen=false;
@@ -391,7 +391,7 @@ bool browserDownload(Job& j,DownloadResult& outcome){
         }
         Staging files(stageDir(j));
         files.open(plan);
-        downloadPieces(j,plan,files);
+        downloadPieces(j,plan,files,Reader{j.referrer,{}});
         mux(j,exe,files,!plan.audio.empty());
         outcome=DownloadResult::complete;
         return true;
@@ -433,7 +433,7 @@ bool download(Job& j,DownloadResult& outcome){
         }
         reader.checkStop();require(!plan.video.empty());
         mediaOutput(j);started=true;
-        files.open(plan);downloadPieces(j,plan,files);
+        files.open(plan);downloadPieces(j,plan,files,reader);
         mux(j,exe,files,!plan.audio.empty());
         outcome=DownloadResult::complete;
     }catch(const Cancelled&){outcome=DownloadResult::paused;}
